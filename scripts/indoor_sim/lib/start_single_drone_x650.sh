@@ -148,9 +148,10 @@ fi
 PROFILE_START="${PEGASUS_PROFILE_START:-0}"
 PROFILE_STEPS="${PEGASUS_PROFILE_STEPS:-1500}"
 PROFILE_OUT="${PEGASUS_PROFILE_OUT:-}"
-# REAL-TIME PACER (2026-10-01, 06 only): hold simulated time to the wall clock.
+# REAL-TIME PACER (2026-10-01, 06; 05_px4_single_drone_t650.py since 2026-10-02):
+# hold simulated time to the wall clock. Other apps ignore it.
 REALTIME_ARG="${PEGASUS_REALTIME:-${SIM_REALTIME:-0}}"
-# With a window, 06 steps physics one 4 ms step at a time and draws a frame every
+# With a window, 06/05 step physics one 4 ms step at a time and draws a frame every
 # RENDER_EVERY steps (default 8 under the pacer; 0 = the old 4-steps-per-frame burst).
 RENDER_EVERY_ARG="${PEGASUS_RENDER_EVERY:-}"
 # SLACK-GATED RENDERING (2026-10-18): with a window and the pacer, 06 draws a frame only while the
