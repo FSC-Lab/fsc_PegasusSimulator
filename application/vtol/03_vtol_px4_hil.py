@@ -64,7 +64,15 @@ class VTOLPx4HilApp:
         )
 
         self.pg = PegasusInterface()
-        self.pg._world = World(**self.pg._world_settings)
+        # ★ SIM_RENDER_HZ (Phase 4, 2026-11-02; unset = Pegasus's 60 Hz): the GUI render rate. The physics step
+        # (1/250 s) and so the dynamics are untouched -- each rendered frame simply carries more physics steps.
+        # The render was 56% of the wall time on an idle machine (every 4th physics step paid ~12 ms for it).
+        _ws = dict(self.pg._world_settings)
+        _rhz = float(os.environ.get("SIM_RENDER_HZ", "0") or 0.0)
+        if _rhz > 0.0:
+            _ws["rendering_dt"] = 1.0 / _rhz
+        self.pg._world_settings = _ws
+        self.pg._world = World(**_ws)
         self.world = self.pg.world
 
         # Large open flat terrain (no walls) + scaled up, so the VTOL can fly a long
@@ -183,6 +191,23 @@ class VTOLPx4HilApp:
         self.pg.set_viewport_camera([5.0, -5.0, 3.0], [0.0, 0.0, 0.5])
         self.stop_sim = False
 
+        # ★ THE LOOP'S CLOCK. SIM_TIME=1 (logic/sim_clock.py): the ROS 2 backend publishes /clock = the time PX4
+        # runs on, and every loop process is launched with use_sim_time. SIM_THROTTLE_MS (a sim-only TEST knob)
+        # sleeps that long in every physics step -- a deliberately slow simulator for the real-time-factor
+        # invariance test; unset = no callback at all. The launcher reads this line to verify both.
+        from pegasus.simulator.logic import sim_clock
+        _thr = float(os.environ.get("SIM_THROTTLE_MS", "0") or 0.0)
+        if _thr > 0.0:
+            self.world.add_physics_callback("sim_throttle", lambda dt: time.sleep(_thr * 1e-3))
+        carb.log_warn(f"[VTOL] clock: {'simulated (SIM_TIME=1): /clock = PX4 time' if sim_clock.ENABLED else 'wall'}"
+                      + (f", throttle {_thr:.1f} ms per physics step" if _thr > 0.0 else "")
+                      + f", physics {1.0 / _ws['physics_dt']:.0f} Hz, render {1.0 / _ws['rendering_dt']:.0f} Hz"
+                      + (", real-time pacing ON" if os.environ.get("SIM_REALTIME", "") == "1" else "")
+                      + (", real-time pacing ON per physics step" if os.environ.get("SIM_REALTIME", "") == "step" else "")
+                      + (f", ROS state node spun every {os.environ['SIM_ROS_SPIN_EVERY']} steps"
+                         if (os.environ.get("SIM_ROS_SPIN_EVERY", "") or "1") != "1" else "")
+                      + (", chase camera OFF" if os.environ.get("PEGASUS_CHASE_CAM", "1") in ("0", "", "false", "False") else ""))
+
     def run(self):
         self.timeline.play()
         carb.log_warn(
@@ -208,11 +233,117 @@ class VTOLPx4HilApp:
                     vehicle = None
             carb.log_warn(f"chase cam {'ON' if vehicle else 'OFF (no vehicle handle)'} offset={off}")
         cam = [0.0, 0.0, 0.0]; nstep = 0
+        # ★ SIM_REALTIME=1 (Phase 4): never let simulated time run ahead of the wall clock -- after each frame,
+        # sleep until the wall has caught up with the physics. With SIM_TIME=1 the loop is correct at any speed;
+        # this makes it run AT real time, so the compute and DDS delays (which stay wall time) are the hardware's
+        # too. A frame that took longer than its simulated duration is never caught up by sprinting (that would be
+        # a burst faster than real time): the pacer re-anchors and the simulation stays that much behind the wall.
+        # Unset = unthrottled, as before.
+        realtime = os.environ.get("SIM_REALTIME", "") == "1"
+        rt_t0 = rt_s0 = None
+        # SIM_REALTIME=step: pace every PHYSICS STEP instead of every rendered frame. The frame pacer above lets a
+        # frame's physics steps run as one burst (at render 20 Hz: 48 ms of simulated time in ~35 ms of wall, then
+        # the clock stands still through the render) -- every loop process on /clock then sees time run ~1.4x inside
+        # each burst. This pacer holds each step's end to its real-time slot; after a render the following steps run
+        # unthrottled until they have caught up, by at most SIM_REALTIME_CATCHUP_MS (default: one rendered frame).
+        # Behind by more than that, it accepts the loss and re-anchors -- it never sprints further.
+        step_pace = os.environ.get("SIM_REALTIME", "") == "step"
+        pace = {"w0": None, "s0": 0.0, "s": 0.0, "sleep": 0.0, "behind": 0.0, "last": 0.0}
+        if step_pace:
+            catchup = float(os.environ.get("SIM_REALTIME_CATCHUP_MS", "") or 1e3 * self.pg._world_settings["rendering_dt"]) * 1e-3
+
+            def _pace_step(dt):
+                pace["s"] += dt
+                now_w = time.perf_counter()
+                if pace["w0"] is None:
+                    pace["w0"], pace["s0"] = now_w, pace["s"]
+                    return
+                ahead = (pace["s"] - pace["s0"]) - (now_w - pace["w0"])
+                if ahead > 0.0:
+                    time.sleep(ahead)
+                    pace["sleep"] += ahead
+                    pace["last"] = ahead
+                else:
+                    pace["behind"] = max(pace["behind"], -ahead)
+                    if -ahead > catchup:
+                        pace["w0"], pace["s0"] = now_w, pace["s"]
+
+            self.world.add_physics_callback("realtime_step", _pace_step)
+        # ★ SIM_STEP_PROFILE=<s> (Phase 4): profile <s> wall seconds of the run, starting SIM_STEP_PROFILE_DELAY
+        # (default 150) s after play -- cProfile on this thread, which is where Isaac runs every physics callback
+        # (vehicle, sensors, PX4 and ROS 2 backends) -- plus each frame's wall time against its simulated length.
+        # Written to SIM_STEP_PROFILE_OUT (default ~/flight_bags/sim_step_profile.txt). Unset = no profiler at all.
+        prof_s = float(os.environ.get("SIM_STEP_PROFILE", "0") or 0.0)
+        prof_delay = float(os.environ.get("SIM_STEP_PROFILE_DELAY", "150") or 150.0)
+        prof, prof_t0, prof_frames, t_play = None, None, [], time.time()
+        self._stalls, self._stall_calls, stall_hb = 0, 0, None
+        if os.environ.get("SIM_STALL_LOG", "") == "1":
+            self._install_stall_log()
+            stall_hb = time.time()
+        # ★ SIM_FRAME_LOG=<path> (Phase 4): one CSV row per frame for the whole run -- the wall time at the frame's
+        # end, the simulated time, the frame's own work (the step, before any real-time sleep) in ms, and its physics
+        # steps: how many, and the mean and worst wall time between consecutive physics callbacks INSIDE the frame
+        # (one physics step each: PhysX + every vehicle/sensor/backend callback; the gap that also carries the render
+        # is the frame's work minus those). Flushed every second so a killed stack keeps it. No profiler: this is the
+        # acceptance measurement. Unset = nothing (no callback is registered).
+        flog_path = os.environ.get("SIM_FRAME_LOG", "").strip()
+        flog, flog_flush, step_t = None, 0.0, []
+        if flog_path:
+            flog = open(os.path.expanduser(flog_path), "w")
+            flog.write("wall_s,sim_s,work_ms,steps,step_mean_ms,step_max_ms,pace_sleep_ms,pace_behind_ms\n")
+            # and every physics step: the wall gap since the previous step's end (the first step of a frame also
+            # carries the previous frame's render) and the per-step pacer's sleep inside it (0 unless SIM_REALTIME=step)
+            slog = open(os.path.expanduser(flog_path) + ".steps.csv", "w")
+            slog.write("gap_ms,sleep_ms,first_of_frame\n")
+            step_prev = [None]
+
+            def _log_step(dt):
+                t = time.perf_counter()
+                if step_prev[0] is not None:
+                    slog.write(f"{1e3 * (t - step_prev[0]):.3f},{1e3 * pace['last']:.3f},{int(not step_t)}\n")
+                step_prev[0] = t
+                pace["last"] = 0.0
+                step_t.append(t)
+
+            self.world.add_physics_callback("frame_log_step", _log_step)
         while not self.stop_sim:
             if not simulation_app.is_running():
                 time.sleep(1.0)
                 continue
+            if prof_s > 0.0 and prof is None and prof_t0 is None and time.time() - t_play >= prof_delay:
+                import cProfile
+                prof = cProfile.Profile(); prof_t0 = time.time(); prof.enable()
+            if prof is not None or flog is not None:
+                f_w0, f_s0 = time.perf_counter(), self.world.current_time
             self.world.step(render=True)
+            if flog is not None:
+                f_w1 = time.perf_counter()
+                gaps = [step_t[k] - step_t[k - 1] for k in range(1, len(step_t))]
+                flog.write(f"{f_w1:.6f},{self.world.current_time:.6f},{1e3 * (f_w1 - f_w0):.3f},{len(step_t)},"
+                           f"{1e3 * sum(gaps) / len(gaps) if gaps else 0.0:.3f},{1e3 * max(gaps) if gaps else 0.0:.3f},"
+                           f"{1e3 * pace['sleep']:.3f},{1e3 * pace['behind']:.3f}\n")
+                step_t.clear()
+                pace["sleep"] = pace["behind"] = 0.0
+                if f_w1 - flog_flush >= 1.0:
+                    flog.flush(); slog.flush(); flog_flush = f_w1
+            if prof is not None:
+                prof_frames.append((time.perf_counter() - f_w0, self.world.current_time - f_s0))
+                if time.time() - prof_t0 >= prof_s:
+                    prof.disable()
+                    self._dump_profile(prof, prof_frames)
+                    prof = None
+            if stall_hb is not None and time.time() - stall_hb >= 60.0:
+                stall_hb = time.time()
+                carb.log_warn(f"[VTOL] stall log: {self._stall_calls} calls timed, {self._stalls} over 50 ms so far")
+            if realtime:
+                now_w, now_s = time.perf_counter(), self.world.current_time
+                if rt_t0 is None:
+                    rt_t0, rt_s0 = now_w, now_s
+                ahead = (now_s - rt_s0) - (now_w - rt_t0)
+                if ahead > 0.0:
+                    time.sleep(ahead)
+                else:
+                    rt_t0, rt_s0 = now_w, now_s      # late: accept it, never sprint to catch up
             if vehicle is not None:
                 nstep += 1
                 if nstep % 2 == 0:                     # every other frame -> smooth + cheap
@@ -227,8 +358,68 @@ class VTOLPx4HilApp:
                         pass
 
         carb.log_warn("VTOLPx4HilApp closing.")
+        if flog is not None:
+            flog.close(); slog.close()
         self.timeline.stop()
         simulation_app.close()
+
+    def _install_stall_log(self):
+        """SIM_STALL_LOG=1 (diagnostic): time every backend call, sensor update and ROS 2 publish made inside a physics
+        step and log each one that takes over 50 ms -- to name what holds a physics step for ~336 ms on a 3 s grid
+        (found 2026-11-02 by SIM_FRAME_LOG). Unset = nothing is wrapped."""
+        import functools
+        try:
+            veh = self.pg.get_vehicle(self.vtol_path)
+        except Exception:
+            veh = self.pg.get_all_vehicles()[0]
+
+        def wrap(obj, name, label):
+            f = getattr(obj, name, None)
+            if f is None or not callable(f):
+                return 0
+
+            @functools.wraps(f)
+            def timed(*a, **k):
+                t = time.perf_counter()
+                r = f(*a, **k)
+                dt = time.perf_counter() - t
+                if dt > 0.05:
+                    self._stalls += 1
+                    carb.log_warn(f"[VTOL] STALL {1e3 * dt:.0f} ms in {label}")
+                return r
+            setattr(obj, name, timed)
+            return 1
+
+        n = 0
+        for b in veh._backends:
+            bn = type(b).__name__
+            for m in ("update", "update_state", "update_sensor", "update_graphical_sensor"):
+                n += wrap(b, m, f"{bn}.{m}")
+            for attr, v in list(vars(b).items()):
+                if type(v).__name__ == "Publisher" and hasattr(v, "publish"):
+                    n += wrap(v, "publish", f"{bn}.{attr}.publish")
+        for sn in veh._sensors:
+            n += wrap(sn, "update", f"sensor {type(sn).__name__}")
+        self._stall_calls = n
+        carb.log_warn(f"[VTOL] stall log ON: {n} calls timed")
+
+    def _dump_profile(self, prof, frames):
+        """SIM_STEP_PROFILE's report: the frames' wall time against their simulated length, then cProfile's top."""
+        import io
+        import pstats
+        import numpy as np
+        out = os.path.expanduser(os.environ.get("SIM_STEP_PROFILE_OUT", "~/flight_bags/sim_step_profile.txt"))
+        w = np.array([f[0] for f in frames]); sdur = np.array([f[1] for f in frames])
+        buf = io.StringIO()
+        buf.write(f"frames {len(w)}  wall {w.sum():.2f} s  sim {sdur.sum():.2f} s  RTF {sdur.sum() / max(w.sum(), 1e-9):.3f}\n")
+        buf.write(f"frame wall ms: mean {1e3 * w.mean():.2f} p50 {1e3 * np.median(w):.2f} p99 {1e3 * np.percentile(w, 99):.2f} "
+                  f"worst {1e3 * w.max():.2f} | frame sim ms: mean {1e3 * sdur.mean():.2f} | frames over their sim length: "
+                  f"{100 * np.mean(w > sdur + 1e-9):.1f}%\n\n")
+        pstats.Stats(prof, stream=buf).sort_stats("cumulative").print_stats(45)
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        with open(out, "w") as f:
+            f.write(buf.getvalue())
+        carb.log_warn(f"[VTOL] step profile -> {out}: " + buf.getvalue().splitlines()[0] + " | " + buf.getvalue().splitlines()[1])
 
 
 def main():

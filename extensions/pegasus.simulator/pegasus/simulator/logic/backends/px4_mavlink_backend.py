@@ -12,6 +12,8 @@ import time
 import numpy as np
 from pymavlink import mavutil
 
+from pegasus.simulator.logic import sim_clock
+
 from pegasus.simulator.logic.state import State
 from pegasus.simulator.logic.backends.backend import Backend, BackendConfig
 from pegasus.simulator.logic.interface.pegasus_interface import PegasusInterface
@@ -618,6 +620,7 @@ class PX4MavlinkBackend(Backend):
 
         # Update the current u_time for px4
         self._current_utime += int(dt * 1000000)
+        sim_clock.advance(self._current_utime)     # the loop's clock under SIM_TIME=1 (logic/sim_clock.py)
 
         # Send sensor messages
         self.send_sensor_msgs(self._current_utime)

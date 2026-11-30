@@ -28,6 +28,8 @@ PX4_BIN="$HOME/PX4-Autopilot/build/px4_sitl_default/bin/px4"
 PX4_WD="$HOME/PX4-Autopilot/build/px4_sitl_default/rootfs_vtol0"
 
 say(){ echo "[restart_hil] $*"; }
+# the clock the running stack was launched on (start_vtol_smc_hil.sh records it; none recorded = the wall clock)
+_SESS_ST=$(tmux show-environment -t "$SESSION" SIM_TIME 2>/dev/null | sed -n 's/^SIM_TIME=//p')
 
 # `--if-needed` skips the whole restart when the stack is verifiably healthy: link up, no poll
 # timeouts, both controllers alive, no NMPC traceback.  The restart-every-time rule exists because
@@ -39,7 +41,7 @@ if [ "${1:-}" = "--if-needed" ]; then
   # near origin).  The vehicle half matters: a healthy stack can still be holding an aircraft
   # that is inverted or parked a kilometre downrange from the last flight, and starting a
   # mission from there is not a validated case.
-  if OUT=$(bash "$ROOT/scripts/hil_health.sh"); then
+  if [ "${_SESS_ST:-0}" = "${SIM_TIME:-0}" ] && OUT=$(bash "$ROOT/scripts/hil_health.sh"); then
     echo "[restart_hil] $OUT"
     echo "[restart_hil] stack and vehicle are fit — SKIPPING the restart"
     echo "[restart_hil] READY."
@@ -54,9 +56,18 @@ fi
 # off to the full launcher instead.  (This branch was deleted once by an over-wide edit to the
 # --if-needed block above; if the script ever reports "link not healthy" from a cold machine,
 # check that it is still here.)
+# ★ ONE CLOCK PER STACK (2026-11-02). Under SIM_TIME=1 the warm path below cannot be used: it restarts Isaac --
+# and with it /clock, from zero -- while the mocap emulator, the estimator, the EV bridge and the SMC keep running
+# on the old clock. Nor may a stack launched on the other clock be half-restarted onto this one. Either way: tear
+# the stack down and cold-start it. SIM_TIME unset on both sides = exactly the path below, as before.
+if tmux has-session -t "$SESSION" 2>/dev/null && { [ "${SIM_TIME:-0}" = 1 ] || [ "${_SESS_ST:-0}" != "${SIM_TIME:-0}" ]; }; then
+  say "clock: this launch SIM_TIME=${SIM_TIME:-0}, the running stack SIM_TIME=${_SESS_ST:-0} -- tearing it down for a cold start"
+  bash "$ROOT/scripts/kill_hil.sh" >/dev/null 2>&1
+  sleep 2
+fi
 if ! tmux has-session -t "$SESSION" 2>/dev/null; then
   say "no '$SESSION' tmux session — cold-starting via start_vtol_smc_hil.sh"
-  CONTROLLERS="${CONTROLLERS:-geometric nmpc_full cascade}" VTOL_SLOSH="${VTOL_SLOSH:-0}" VTOL_TANK="${VTOL_TANK:-1}" FSC_AIRFRAME_ID="${FSC_AIRFRAME_ID:-}" VTOL_TANK_KG="${VTOL_TANK_KG:-0.502}" VTOL_TANK_R="${VTOL_TANK_R:-}" VTOL_TANK_DX="${VTOL_TANK_DX:-0}" VTOL_CG_DX="${VTOL_CG_DX:-0}" CASC_L1="${CASC_L1:-true}" \
+  SIM_TIME="${SIM_TIME:-0}" SIM_THROTTLE_MS="${SIM_THROTTLE_MS:-}" SIM_RENDER_HZ="${SIM_RENDER_HZ:-}" SIM_REALTIME="${SIM_REALTIME:-}" SIM_STEP_PROFILE="${SIM_STEP_PROFILE:-}" SIM_STEP_PROFILE_DELAY="${SIM_STEP_PROFILE_DELAY:-}" SIM_STEP_PROFILE_OUT="${SIM_STEP_PROFILE_OUT:-}" SIM_FRAME_LOG="${SIM_FRAME_LOG:-}" SIM_ROS_SPIN_EVERY="${SIM_ROS_SPIN_EVERY:-}" SIM_REALTIME_CATCHUP_MS="${SIM_REALTIME_CATCHUP_MS:-}" CONTROLLERS="${CONTROLLERS:-geometric nmpc_full cascade}" VTOL_SLOSH="${VTOL_SLOSH:-0}" VTOL_TANK="${VTOL_TANK:-1}" FSC_AIRFRAME_ID="${FSC_AIRFRAME_ID:-}" VTOL_TANK_KG="${VTOL_TANK_KG:-0.502}" VTOL_TANK_R="${VTOL_TANK_R:-}" VTOL_TANK_DX="${VTOL_TANK_DX:-0}" VTOL_CG_DX="${VTOL_CG_DX:-0}" CASC_L1="${CASC_L1:-true}" \
   CASC_NODE_PY="${CASC_NODE_PY:-}" \
     bash "$ROOT/scripts/start_vtol_smc_hil.sh" --here "${CFG:-pieper_machine}"
   RC=$?

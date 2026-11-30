@@ -51,6 +51,8 @@ import time
 import carb
 from pymavlink import mavutil
 
+from pegasus.simulator.logic import sim_clock
+
 from pegasus.simulator.logic.backends.px4_mavlink_backend import (
     PX4MavlinkBackend,
     PX4MavlinkBackendConfig,
@@ -206,11 +208,13 @@ class PX4VTOLMavlinkBackend(PX4MavlinkBackend):
         # PX4 sets MAV_MODE_FLAG_SAFETY_ARMED (128) when armed (mode == 129 typ.).
         armed = bool(mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
         if armed and not self._last_armed:
-            self._armed_at = time.monotonic()            # the arming edge: PX4's spool-up starts here
+            self._armed_at = sim_clock.now()             # the arming edge: PX4's spool-up starts here
         self._last_armed = armed
 
-        self._command = self._map_controls(controls, time.monotonic() - getattr(self, "_armed_at", 0.0)) if armed else {}
-        self._last_control_time = time.monotonic()
+        # PX4's spool-up runs on its own (simulated) clock: with SIM_TIME=1 the window and the watchdog below are
+        # measured on that clock too (sim_clock.now() is time.monotonic() otherwise, as before)
+        self._command = self._map_controls(controls, sim_clock.now() - getattr(self, "_armed_at", 0.0)) if armed else {}
+        self._last_control_time = sim_clock.now()
         self._timeout_warned = False
 
         # Optional bring-up logging (export PEGASUS_HIL_DEBUG=1). Shows both the
@@ -265,7 +269,7 @@ class PX4VTOLMavlinkBackend(PX4MavlinkBackend):
         """Return the latest VTOL channel dict (see VTOL._read_command), or the
         disarmed/safe empty dict if the HIL link has gone quiet."""
         if self._command and self._control_timeout > 0.0:
-            silent = time.monotonic() - self._last_control_time
+            silent = sim_clock.now() - self._last_control_time
             if silent > self._control_timeout:
                 if not self._timeout_warned:
                     self._timeout_warned = True

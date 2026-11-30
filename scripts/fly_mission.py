@@ -20,6 +20,7 @@ import time
 import numpy as np
 import rclpy
 from rclpy.node import Node
+from rclpy.parameter import Parameter
 from rclpy.qos import qos_profile_sensor_data
 from fsc_autopilot_ros2_msgs.msg import Mocap, PositionControllerReference
 
@@ -32,9 +33,23 @@ def rpy(q):
     return math.degrees(roll), math.degrees(pitch), math.degrees(yaw)
 
 
+# ★ THE LOOP'S CLOCK (2026-11-02). --sim-time (a SIM_TIME=1 stack): leg timeouts, the hold soak and the mission cap
+# run on the simulator's /clock (use_sim_time), the clock the plant, PX4 and the safe controller then run on.
+# Default: the wall clock, exactly as before.
+SIM_TIME = False
+_CLOCK_NODE = None
+
+
+def now():
+    if SIM_TIME:
+        return _CLOCK_NODE.get_clock().now().nanoseconds * 1e-9 if _CLOCK_NODE is not None else 0.0
+    return time.time()
+
+
 class Mission(Node):
     def __init__(self, ns, wps, tol, vtol, leg_timeout, quiet):
-        super().__init__("fly_mission")
+        super().__init__("fly_mission",
+                         parameter_overrides=[Parameter("use_sim_time", value=True)] if SIM_TIME else [])
         self.pub = self.create_publisher(
             PositionControllerReference,
             f"/{ns}/fsc_autopilot_ros2/position_controller/reference", 10)
@@ -44,7 +59,7 @@ class Mission(Node):
         self.wps = wps
         self.tol, self.vtol, self.leg_timeout, self.quiet = tol, vtol, leg_timeout, quiet
         self.i = 0
-        self.t_leg = time.time()
+        self.t_leg = now()
         self.samples = []
         self.results = []
         self.create_timer(0.1, self.step)
@@ -74,7 +89,7 @@ class Mission(Node):
         d = float(np.linalg.norm(self.p - np.array(wp[:3])))
         sp = float(np.linalg.norm(self.v))
         self.samples.append((self.p.copy(), sp, self.att, d))
-        el = time.time() - self.t_leg
+        el = now() - self.t_leg
         if (d < self.tol and sp < self.vtol) or el > self.leg_timeout:
             arr = np.array([s[0] for s in self.samples])
             spd = np.array([s[1] for s in self.samples])
@@ -92,7 +107,7 @@ class Mission(Node):
                   f"|roll|max {r['roll']:.1f} |pitch|max {r['pitch']:.1f} deg", flush=True)
             self.samples = []
             self.i += 1
-            self.t_leg = time.time()
+            self.t_leg = now()
             if self.i >= len(self.wps):
                 self.done = True
 
@@ -101,7 +116,7 @@ class Mission(Node):
             return
         wp = self.wps[self.i]
         d = float(np.linalg.norm(self.p - np.array(wp[:3])))
-        print(f"    t={time.time()-self.t_leg:5.1f} p=({self.p[0]:7.2f},{self.p[1]:6.2f},"
+        print(f"    t={now()-self.t_leg:5.1f} p=({self.p[0]:7.2f},{self.p[1]:6.2f},"
               f"{self.p[2]:6.2f}) |v|={np.linalg.norm(self.v):4.2f} "
               f"rpy=({self.att[0]:+5.1f},{self.att[1]:+5.1f},{self.att[2]:+6.1f}) "
               f"-> wp{self.i+1} {d:6.2f} m", flush=True)
@@ -117,6 +132,7 @@ def main():
     ap.add_argument("--leg-timeout", type=float, default=90.0)
     ap.add_argument("--hold", type=float, default=0.0, help="hover-hold soak [s] at the first wp")
     ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--sim-time", action="store_true", help="time every window on the simulator's /clock (SIM_TIME=1 stacks)")
     a = ap.parse_args()
 
     if a.wp:
@@ -129,15 +145,26 @@ def main():
                (20, 10, 3, 90), (20, 10, 0.35, 90)]
     print(f"mission: {len(wps)} legs, tol {a.tol} m / {a.vtol} m/s")
     rclpy.init()
+    global SIM_TIME, _CLOCK_NODE
+    SIM_TIME = a.sim_time
     n = Mission(a.ns, wps, a.tol, a.vtol, a.leg_timeout, a.quiet)
-    t0 = time.time()
+    _CLOCK_NODE = n
+    if SIM_TIME:
+        # no /clock yet reads 0; the first leg's timer would expire the instant the clock arrived
+        t_wall = time.time()
+        while rclpy.ok() and n.get_clock().now().nanoseconds == 0:
+            rclpy.spin_once(n, timeout_sec=0.1)
+            if time.time() - t_wall > 60.0:
+                print("--sim-time but no /clock in 60 s -- is the stack on SIM_TIME=1?"); sys.exit(2)
+        n.t_leg = now()
+    t0 = now()
     try:
-        while rclpy.ok() and not n.done and time.time() - t0 < 600:
+        while rclpy.ok() and not n.done and now() - t0 < 600:
             rclpy.spin_once(n, timeout_sec=0.05)
         if a.hold > 0:
             print(f"  HOLD {a.hold:.0f}s at the last waypoint")
-            th = time.time(); pos = []
-            while rclpy.ok() and time.time() - th < a.hold:
+            th = now(); pos = []
+            while rclpy.ok() and now() - th < a.hold:
                 rclpy.spin_once(n, timeout_sec=0.05)
                 n.send(wps[-1])
                 if n.p is not None:
@@ -149,7 +176,7 @@ def main():
     except KeyboardInterrupt:
         pass
     ok = all(not r["timeout"] for r in n.results) and len(n.results) == len(wps)
-    print(f"\nMISSION {'COMPLETE' if ok else 'INCOMPLETE'} in {time.time()-t0:.0f}s")
+    print(f"\nMISSION {'COMPLETE' if ok else 'INCOMPLETE'} in {now()-t0:.0f}s")
     for r in n.results:
         print(f"   ({r['wp'][0]:6.1f},{r['wp'][1]:6.1f},{r['wp'][2]:5.1f}) "
               f"err {r['err']:.3f} m  alt dev {r['dz']:.2f} m  vmax {r['vmax']:.2f} m/s")

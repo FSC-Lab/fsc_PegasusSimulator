@@ -63,8 +63,15 @@ param save
 > re-stamped `offboard_control_mode.timestamp` comes out **stale**, the
 > `data_is_recent` check in `offboardCheck.cpp` fails, and PX4 refuses the
 > offboard switch (`"Switching to Offboard is currently not available"`). With
-> sync **off**, PX4 uses the raw timestamp as-is; since wall-clock ≫ sim-time the
-> recency test always passes and offboard becomes available.
+> sync **off** the offset is zero, and PX4's generated deserializer
+> (`Tools/msg/templates/ucdr/msg.h.em`) sets every nonzero incoming `timestamp` /
+> `timestamp_sample` to `min(ts - offset, hrt_absolute_time())`. A wall-clock
+> (unix-epoch) stamp is far above PX4's simulated time, so it is replaced by
+> PX4's **arrival** time and the recency test always passes. (The earlier wording
+> here, "PX4 uses the raw timestamp as-is", described the result but not the
+> mechanism; corrected 2026-11-02.) With `SIM_TIME=1` the ROS nodes run on
+> `/clock`, which Pegasus publishes from the very time it hands PX4, so their
+> stamps are already in PX4's time base and survive the clamp as the publish time.
 
 These persist in the SITL parameter file after `param save`, so they only need
 to be set once per build.

@@ -31,6 +31,7 @@ import time
 import numpy as np
 import rclpy
 from rclpy.node import Node
+from rclpy.parameter import Parameter
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, qos_profile_sensor_data
 from fsc_autopilot_ros2_msgs.msg import Mocap, PositionControllerReference
 from px4_msgs.msg import VehicleCommand, VehicleStatus
@@ -66,9 +67,24 @@ def preflight(cfg, isaac_log):
     return bad, af, isaac_log
 
 
+# ★ THE LOOP'S CLOCK (2026-11-02). --sim-time (a SIM_TIME=1 stack): the reference ramp, the holds, the leg timeouts,
+# the stale-state abort and the disarm waits all run on the simulator's /clock (use_sim_time), the clock the plant,
+# PX4 and the autopilot then run on. On the wall clock at RTF 0.4 the ramp flew 2.5x its speed in plant time and a
+# 15 s hold lasted 6 s of flight. Default: now(), exactly as before.
+SIM_TIME = False
+_CLOCK_NODE = None
+
+
+def now():
+    if SIM_TIME:
+        return _CLOCK_NODE.get_clock().now().nanoseconds * 1e-9 if _CLOCK_NODE is not None else 0.0
+    return time.monotonic()
+
+
 class Flight(Node):
     def __init__(self, a):
-        super().__init__("fly_fsc_cpp")
+        super().__init__("fly_fsc_cpp",
+                         parameter_overrides=[Parameter("use_sim_time", value=True)] if SIM_TIME else [])
         ns = a.ns
         self.a = a
         self.ref_pub = self.create_publisher(PositionControllerReference,
@@ -81,13 +97,14 @@ class Flight(Node):
         self.armed = False; self.nav = None
         self.ref = None                      # the streamed (rate-limited) reference
         self.goal = None
+        self._t_tick = None
         self.create_timer(1.0 / 30.0, self.tick)
 
     def on_mocap(self, m):
         self.p = np.array([m.pose.position.x, m.pose.position.y, m.pose.position.z])
         self.v = np.array([m.twist.linear.x, m.twist.linear.y, m.twist.linear.z])
         self.att = rpy(m.pose.orientation)
-        self.t_state = time.monotonic()
+        self.t_state = now()
 
     def on_status(self, s):
         self.armed = s.arming_state == 2
@@ -97,6 +114,10 @@ class Flight(Node):
         if self.ref is None or self.goal is None:
             return
         dt = 1.0 / 30.0
+        if SIM_TIME:                          # a timer on /clock fires on the physics step after its deadline
+            t = now()
+            dt = t - self._t_tick if self._t_tick is not None and t > self._t_tick else dt
+            self._t_tick = t
         d = self.goal - self.ref
         dh = d[:2]; nh = float(np.linalg.norm(dh))
         if nh > 1e-9:
@@ -122,23 +143,23 @@ def land_in_place(n, spin, z_ground, timeout):
     """Descend on the aircraft's current x, y and disarm once it is down and still (the descend leg's rule:
     2 s down -> disarm, 6 s -> forced). True when PX4 reports disarmed."""
     n.goal = np.array([n.p[0], n.p[1], z_ground - 0.3])
-    t0 = time.monotonic(); t_in = None; last = 0.0
-    while time.monotonic() - t0 < timeout:
+    t0 = now(); t_in = None; last = 0.0
+    while now() - t0 < timeout:
         spin(0.02)
-        now = time.monotonic()
+        t_now = now()
         if not n.armed:
             return True
-        if now - n.t_state > 0.5:
+        if t_now - n.t_state > 0.5:
             return False
-        if now - last > 1.0:
-            last = now
+        if t_now - last > 1.0:
+            last = t_now
             print(f"  land       p ({n.p[0]:+6.2f},{n.p[1]:+6.2f},{n.p[2]:5.2f}) |v| {np.linalg.norm(n.v):4.2f}", flush=True)
         if n.p[2] - z_ground < 0.15 and float(np.linalg.norm(n.v)) < 0.2:
             if t_in is None:
-                t_in = now
-            if now - t_in > 2.0:
+                t_in = t_now
+            if t_now - t_in > 2.0:
                 n.vcmd(400, 0.0)
-                if now - t_in > 6.0:
+                if t_now - t_in > 6.0:
                     n.vcmd(400, 0.0, 21196.0)
         else:
             t_in = None
@@ -162,6 +183,7 @@ def main():
     ap.add_argument("--leg_timeout", type=float, default=60.0)
     ap.add_argument("--att_abort", type=float, default=45.0)
     ap.add_argument("--skip_preflight", action="store_true")
+    ap.add_argument("--sim-time", action="store_true", help="time every window on the simulator's /clock (SIM_TIME=1 stacks)")
     a = ap.parse_args()
     wps = [tuple(float(v) for v in w.split(",")) for w in (a.wp or ["10,0", "0,0"])]
     if a.cfg is None and not a.land_here:
@@ -175,17 +197,29 @@ def main():
         if bad:
             return 2
     rclpy.init()
+    global SIM_TIME, _CLOCK_NODE
+    SIM_TIME = a.sim_time
     n = Flight(a)
+    _CLOCK_NODE = n
     spin = lambda s: rclpy.spin_once(n, timeout_sec=s)   # noqa: E731
-    t_end = time.monotonic() + 30.0
-    while time.monotonic() < t_end and (n.p is None or n.nav is None):
+    if SIM_TIME:
+        # no /clock yet reads 0; every window below would end the instant the clock arrived
+        t_wall = time.monotonic()
+        while n.get_clock().now().nanoseconds == 0:
+            spin(0.1)
+            if time.monotonic() - t_wall > 60.0:
+                print("[fly_fsc_cpp] REFUSED: --sim-time but no /clock in 60 s (is the stack on SIM_TIME=1?)"); return 2
+    t_end = now() + 30.0
+    while now() < t_end and (n.p is None or n.nav is None):
         spin(0.1)
+    if not SIM_TIME and n.count_publishers("/clock") > 0:
+        print("[fly_fsc_cpp] REFUSED: the stack publishes /clock (SIM_TIME=1) -- pass --sim-time"); return 2
     if n.p is None or n.nav is None:
         print(f"[fly_fsc_cpp] REFUSED: no mocap ({n.p is not None}) or no vehicle_status ({n.nav is not None})")
         return 2
-    t_end = time.monotonic() + 10.0                     # DDS discovery of a node a second old is not instant
+    t_end = now() + 10.0                     # DDS discovery of a node a second old is not instant
     names = n.get_node_names()
-    while "autopilot_sv_baseline_node" not in names and time.monotonic() < t_end:
+    while "autopilot_sv_baseline_node" not in names and now() < t_end:
         spin(0.2); names = n.get_node_names()
     if "autopilot_sv_baseline_node" not in names:
         print(f"[fly_fsc_cpp] REFUSED: autopilot_sv_baseline_node is not running ({sorted(names)[:12]})")
@@ -209,8 +243,8 @@ def main():
     print(f"[fly_fsc_cpp] home {np.round(home, 2)}; streaming the reference, then OFFBOARD + ARM")
     n_armed0 = 0 if a.skip_preflight else sum(1 for ln in open(ilog, errors="replace") if "[VTOL_HIL" in ln and "armed=True" in ln)
     n.ref = home.copy(); n.ref[2] = home[2]; n.goal = home.copy()
-    t0 = time.monotonic()
-    while time.monotonic() - t0 < 2.0:
+    t0 = now()
+    while now() - t0 < 2.0:
         spin(0.05)
     for attempt in range(15):
         if n.nav != 14:
@@ -219,8 +253,8 @@ def main():
             n.vcmd(400, 1.0)
         else:
             break
-        t1 = time.monotonic()
-        while time.monotonic() - t1 < 1.0:
+        t1 = now()
+        while now() - t1 < 1.0:
             spin(0.05)
     if not (n.armed and n.nav == 14):
         print(f"[fly_fsc_cpp] REFUSED by PX4: armed={n.armed} nav_state={n.nav} (14 = OFFBOARD)")
@@ -233,12 +267,12 @@ def main():
     if not a.skip_preflight:
         # the log arrives through a pipe: wait for NEW armed lines past the spool-up window (<= 10 s), do not
         # read it once (2026-10-28: a 3 s single read found none and refused a healthy stack)
-        t1 = time.monotonic(); lines = []
-        while time.monotonic() - t1 < 10.0:
+        t1 = now(); lines = []
+        while now() - t1 < 10.0:
             spin(0.1)
             s = open(ilog, errors="replace").read()
             armed_lines = [ln for ln in s.splitlines() if "[VTOL_HIL" in ln and "armed=True" in ln]
-            if len(armed_lines) - n_armed0 >= 8 and time.monotonic() - t1 > 3.0:
+            if len(armed_lines) - n_armed0 >= 8 and now() - t1 > 3.0:
                 lines = armed_lines; break
         m = re.findall(r"tilt map: .*?\(tilt_max ([\d.]+)", s)
         tmax = float(m[-1]) if m else None
@@ -262,15 +296,15 @@ def main():
     legs = [("climb", np.array([home[0], home[1], home[2] + a.alt]))]
     legs += [(f"wp({x:g},{y:g})", np.array([home[0] + x, home[1] + y, home[2] + a.alt])) for x, y in wps]
     legs += [("descend", np.array([home[0], home[1], home[2] - 0.3]))]
-    rows = []; holds = []; t_fly = time.monotonic(); last_print = 0.0; aborted = None
+    rows = []; holds = []; t_fly = now(); last_print = 0.0; aborted = None
     worst_att = 0.0; yaw0 = n.att[2]; worst_yaw = 0.0; climb_over = 0.0
     for name, goal in legs:
         n.goal = goal.copy()
-        t_leg = time.monotonic(); t_in = None; hold_err = []
+        t_leg = now(); t_in = None; hold_err = []
         while True:
             spin(0.02)
-            now = time.monotonic(); t = now - t_fly
-            if now - n.t_state > 0.5:
+            t_now = now(); t = t_now - t_fly
+            if t_now - n.t_state > 0.5:
                 aborted = "mocap stale"; break
             roll, pitch, yaw = n.att
             worst_att = max(worst_att, abs(roll), abs(pitch))
@@ -284,34 +318,34 @@ def main():
                     break
                 aborted = f"PX4 left OFFBOARD/armed (nav {n.nav}, armed {n.armed})"; break
             err = float(np.linalg.norm(n.p - goal)); spd = float(np.linalg.norm(n.v))
-            if now - last_print > 1.0:
-                last_print = now
+            if t_now - last_print > 1.0:
+                last_print = t_now
                 print(f"  t {t:6.1f} {name:10s} p ({n.p[0]:+6.2f},{n.p[1]:+6.2f},{n.p[2]:5.2f}) ref ({n.ref[0]:+6.2f},"
                       f"{n.ref[1]:+6.2f},{n.ref[2]:5.2f}) err {err:5.2f} |v| {spd:4.2f} rpy ({roll:+5.1f},{pitch:+5.1f},"
                       f"{yaw:+6.1f})", flush=True)
             if name == "descend":
                 if n.p[2] - home[2] < 0.15 and spd < 0.2:
                     if t_in is None:
-                        t_in = now
-                    if now - t_in > 2.0:
+                        t_in = t_now
+                    if t_now - t_in > 2.0:
                         n.vcmd(400, 0.0)
-                        if now - t_in > 6.0:
+                        if t_now - t_in > 6.0:
                             n.vcmd(400, 0.0, 21196.0)     # force, if PX4 will not disarm on its own
                 else:
                     t_in = None
-                if now - t_leg > a.leg_timeout + 30:
+                if t_now - t_leg > a.leg_timeout + 30:
                     aborted = "descend timeout"; break
                 continue
             arrived = err < a.tol and spd < a.vtol and float(np.linalg.norm(n.ref - goal)) < 1e-6
             if arrived and t_in is None:
-                t_in = now
+                t_in = t_now
             if t_in is not None:
                 hold_err.append(n.p - goal)
-                if now - t_in >= a.hold:
+                if t_now - t_in >= a.hold:
                     e = np.array(hold_err); en = np.linalg.norm(e, axis=1)
                     holds.append((name, float(en.mean()), float(e.std(axis=0).max()), float(en.max())))
                     break
-            if now - t_leg > a.leg_timeout:
+            if t_now - t_leg > a.leg_timeout:
                 aborted = f"{name}: not inside {a.tol} m within {a.leg_timeout:g} s (err {err:.2f})"; break
         if aborted:
             break

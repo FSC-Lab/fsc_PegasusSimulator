@@ -66,6 +66,12 @@ FSC_CFG_DIR="${FSC_CFG_DIR:-$BAG_DIR/config_$(basename "$AF_FILE" .cfg)}"
 
 PEGASUS_HIL_DEBUG="${PEGASUS_HIL_DEBUG:-1}"   # ON here: fly_fsc_cpp.py reads the mapped tilt channels from it before the climb
 VTOL_ROS2_STATE=1                                          # REQUIRED: Isaac must publish state for mocap
+# ★ THE LOOP'S CLOCK (2026-11-02): SIM_TIME=1 = Isaac publishes /clock (the time PX4 runs on) and the emulator,
+# the estimator, the autopilot and the recorder run on it (start_vtol_smc_hil.sh has the long note). Default 0 =
+# the wall clock, as before. SIM_THROTTLE_MS: sim-only test knob (Isaac sleeps that long per physics step).
+SIM_TIME="${SIM_TIME:-0}"
+SIMT=""; SIMT_BOOL=false; BAG_SIMT=""
+if [ "$SIM_TIME" = 1 ]; then SIMT="-p use_sim_time:=true"; SIMT_BOOL=true; BAG_SIMT="--use-sim-time"; fi
 # ============================================================================
 
 set -euo pipefail
@@ -179,6 +185,7 @@ if command -v MicroXRCEAgent >/dev/null 2>&1; then MicroXRCEAgent udp4 -p $DDS_A
 else echo 'ERROR: MicroXRCEAgent not on PATH. Run:  MicroXRCEAgent udp4 -p $DDS_AGENT_PORT'; fi
 exec bash
 "
+tmux set-environment -t "$SESSION" SIM_TIME "$SIM_TIME"   # the session's clock (fly_fsc_cpp.py reads it)
 
 # ---- Window 1: PX4 SITL (4101 tiltrotor, HIL — Pegasus is the simulator) ----
 tmux new-window -t "$SESSION" -n "1-px4" "
@@ -199,7 +206,7 @@ echo '[pane2] Isaac Sim (VTOL HIL scene, state->mocap ON)...'
 unset PYTHONHOME PYTHONPATH PYTHONEXE VIRTUAL_ENV VIRTUAL_ENV_PROMPT CONDA_PREFIX CONDA_DEFAULT_ENV CONDA_SHLVL
 export ROS_DOMAIN_ID=\${ROS_DOMAIN_ID:-0} RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 export LD_LIBRARY_PATH=\"\${LD_LIBRARY_PATH:-}:$BRIDGE_LIB\"
-PYTHONUNBUFFERED=1 PEGASUS_HIL_DEBUG=$PEGASUS_HIL_DEBUG VTOL_ROS2_STATE=$VTOL_ROS2_STATE FSC_AIRFRAME_ID='${FSC_AIRFRAME_ID:-}' \
+PYTHONUNBUFFERED=1 PEGASUS_HIL_DEBUG=$PEGASUS_HIL_DEBUG VTOL_ROS2_STATE=$VTOL_ROS2_STATE SIM_TIME=$SIM_TIME SIM_THROTTLE_MS='${SIM_THROTTLE_MS:-}' SIM_RENDER_HZ=${SIM_RENDER_HZ:-} SIM_REALTIME=${SIM_REALTIME:-} SIM_STEP_PROFILE=${SIM_STEP_PROFILE:-} SIM_STEP_PROFILE_DELAY=${SIM_STEP_PROFILE_DELAY:-} SIM_STEP_PROFILE_OUT=${SIM_STEP_PROFILE_OUT:-} SIM_FRAME_LOG=${SIM_FRAME_LOG:-} SIM_ROS_SPIN_EVERY=${SIM_ROS_SPIN_EVERY:-} SIM_REALTIME_CATCHUP_MS=${SIM_REALTIME_CATCHUP_MS:-} SIM_STALL_LOG=${SIM_STALL_LOG:-} PEGASUS_CHASE_CAM=${PEGASUS_CHASE_CAM:-1} FSC_AIRFRAME_ID='${FSC_AIRFRAME_ID:-}' \
   VTOL_TILT_PX4CA='$VTOL_TILT_PX4CA' VTOL_SLOSH='${VTOL_SLOSH:-0}' VTOL_TANK='${VTOL_TANK:-1}' \
   VTOL_TANK_KG='${VTOL_TANK_KG:-}' VTOL_TANK_R='${VTOL_TANK_R:-}' VTOL_TANK_F1='${VTOL_TANK_F1:-}' \
   VTOL_TANK_ZETA='${VTOL_TANK_ZETA:-}' VTOL_TANK_DX='${VTOL_TANK_DX:-0}' VTOL_TANK_DZ='${VTOL_TANK_DZ:-0}' \
@@ -212,16 +219,19 @@ tmux new-window -t "$SESSION" -n "3-mocap" "
 $ROS_PRELUDE
 echo '[pane3] waiting $D_EMU s for Isaac state topics...'; sleep $D_EMU
 echo '[pane3] mocap emulator  bodies=$UAV_PREFIX'
-ros2 launch isaacsim_optitrack_ros2_emulator emulator_launch.py bodies:=$UAV_PREFIX
+ros2 launch isaacsim_optitrack_ros2_emulator emulator_launch.py bodies:=$UAV_PREFIX use_sim_time:=$SIMT_BOOL
 echo '[pane3] emulator exited.'; exec bash
 "
 
 # ---- Window 4: state estimator (indoor): mocap -> odom + EKF vision_pose ----
+# SIM_TIME=1: the node itself, with the launch file's name/namespace/parameter plus use_sim_time
+EST_CMD="ros2 launch fsc_drone_state_estimator_ros2 indoor_estimator_launch.py uav_prefix:=$UAV_PREFIX"
+[ "$SIM_TIME" = 1 ] && EST_CMD="ros2 run fsc_drone_state_estimator_ros2 indoor_state_estimator_node --ros-args -r __ns:=/$UAV_PREFIX -r __node:=${UAV_PREFIX}_node -p uav_prefix:=$UAV_PREFIX -p use_sim_time:=true"
 tmux new-window -t "$SESSION" -n "4-estimator" "
 $ROS_PRELUDE
 echo '[pane4] waiting $D_EST s for mocap...'; sleep $D_EST
 echo '[pane4] indoor state estimator  uav_prefix=$UAV_PREFIX'
-ros2 launch fsc_drone_state_estimator_ros2 indoor_estimator_launch.py uav_prefix:=$UAV_PREFIX
+$EST_CMD
 echo '[pane4] estimator exited.'; exec bash
 "
 
@@ -231,7 +241,7 @@ $ROS_PRELUDE
 echo '[pane5] waiting $D_AP s for estimator + PX4 topics...'; sleep $D_AP
 echo '[pane5] fsc_autopilot  ns=/$UAV_PREFIX  params=$AUTOPILOT_PARAMS'
 ros2 run fsc_autopilot_ros2 autopilot_sv_baseline_node \
-    --ros-args -r __ns:=/$UAV_PREFIX -r __node:=autopilot_sv_baseline_node --params-file \"$AUTOPILOT_PARAMS\"
+    --ros-args -r __ns:=/$UAV_PREFIX -r __node:=autopilot_sv_baseline_node --params-file \"$AUTOPILOT_PARAMS\" $SIMT
 echo '[pane5] autopilot exited.'; exec bash
 "
 
@@ -244,7 +254,7 @@ echo '[pane6] waiting $D_GS s for the stack...'; sleep $D_GS
 if [ -f \"$GS_DIR/src/$GS_MAIN\" ]; then
   cd \"$GS_DIR\"                       # run from REPO ROOT (GUI reads src/ROS_Node/geofence.json relatively)
   echo '[pane6] ground station GUI ($GS_MAIN) — arm + Offboard + set a position setpoint'
-  FSC_AIRFRAME_ID='${FSC_AIRFRAME_ID:-}' VTOL_TANK_KG='${VTOL_TANK_KG:-}' /usr/bin/python3 \"src/$GS_MAIN\"
+  GS_SIM_TIME=$SIM_TIME FSC_AIRFRAME_ID='${FSC_AIRFRAME_ID:-}' VTOL_TANK_KG='${VTOL_TANK_KG:-}' /usr/bin/python3 \"src/$GS_MAIN\"
 else
   echo '[pane6] ground station not found at $GS_DIR/src/$GS_MAIN.'
 fi
@@ -310,11 +320,11 @@ tmux new-window -t "$SESSION" -n "9-bag" "
 $ROS_PRELUDE
 sleep $D_AP
 echo '[9-bag] ros2 bag record -a -> $BAG_DIR/fsc_$STAMP'
-ros2 bag record -a --max-cache-size 10485760 -o \"$BAG_DIR/fsc_$STAMP\" 2>&1 | tee \"$BAG_DIR/bag_$STAMP.log\"
+ros2 bag record -a $BAG_SIMT --max-cache-size 10485760 -o \"$BAG_DIR/fsc_$STAMP\" 2>&1 | tee \"$BAG_DIR/bag_$STAMP.log\"
 echo \"[9-bag] recorder exited rc=\${PIPESTATUS[0]} at \$(date +%T)\" | tee -a \"$BAG_DIR/bag_$STAMP.log\"
 exec bash
 "
-echo "fsc_$STAMP af=$AF_FILE cfg=$FSC_CFG_DIR slosh=${VTOL_SLOSH:-0} tank=${VTOL_TANK:-1} water=$TANK_KG tilt_px4ca=$VTOL_TILT_PX4CA yaml_set=${FSC_YAML_SET:-}" >> "$BAG_DIR/LAUNCH_LOG.txt"
+echo "fsc_$STAMP af=$AF_FILE cfg=$FSC_CFG_DIR slosh=${VTOL_SLOSH:-0} tank=${VTOL_TANK:-1} water=$TANK_KG tilt_px4ca=$VTOL_TILT_PX4CA yaml_set=${FSC_YAML_SET:-} simtime=$SIM_TIME${SIM_THROTTLE_MS:+ throttle_ms=$SIM_THROTTLE_MS}" >> "$BAG_DIR/LAUNCH_LOG.txt"
 
 tmux select-window -t "$SESSION:7-helper"   # land on the helper
 if [ -t 1 ] && [ "${ATTACH:-1}" = 1 ]; then tmux attach-session -t "$SESSION"; fi

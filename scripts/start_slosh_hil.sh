@@ -50,6 +50,15 @@ for a in "$@"; do
   esac
 done
 
+# ★ THE LOOP'S CLOCK (2026-11-02): SIM_TIME=1 puts every loop process on the simulator's clock (see
+# start_vtol_smc_hil.sh). Simulation only: refused with the hardware preflight. HZ_SIM measures the READY rate
+# gates in that clock -- a 10 Hz simulated GPS reads 4 Hz of wall time at RTF 0.4.
+HZ_SIM=""
+if [ "${SIM_TIME:-0}" = 1 ]; then
+  if [ "${HW:-0}" = 1 ]; then echo "[slosh_hil] !! SIM_TIME=1 is a simulation switch; refused with HW=1."; exit 1; fi
+  HZ_SIM="-s"
+fi
+
 # --- 1. am I even on a branch that HAS the tank model? ----------------------
 # `git checkout dev_branch_logical` and this file is gone; without this check the
 # run would fall back to the baseline aircraft and look completely normal.
@@ -231,6 +240,7 @@ BANNER=$(echo "$PANE" | grep -c "VTOL_SLOSH set")
 # same early capture -- by READY time PEGASUS_SLOSH_DEBUG has pushed it out of the 2000-line history
 # (the first crosswind launch failed READY on exactly that, 2026-09-16)
 WIND_LINE=$(echo "$PANE" | grep -o "\[VTOL\] wind:.*" | tail -1 | cut -c1-120)
+CLOCK_LINE=$(echo "$PANE" | grep -o "\[VTOL\] clock:.*" | tail -1 | cut -c1-400)   # once, at spawn: read early too
 if [ "$WANT_SLOSH" = "1" ] && [ "$BANNER" -lt 1 ]; then
   echo "[slosh_hil] !! ASKED FOR THE TANK MODEL AND DID NOT GET IT."
   echo "[slosh_hil]    Isaac never logged 'VTOL_SLOSH set -> VTOLSlosh model'."
@@ -320,7 +330,7 @@ fi
 # to look at: tmux was gone and with it every pane's scrollback, so the cause is
 # still unknown. A pane log costs nothing and is the only forensic trail a dead
 # stack leaves.
-for w in 2-isaac 1-px4 6h-cascade 6i-adaptive 6j-indi 6k-aindi; do
+for w in 2-isaac 1-px4 3-mocap 6-geometric 6h-cascade 6i-adaptive 6j-indi 6k-aindi 10-bag; do
   tmux pipe-pane -o -t "$SESSION:$w" "cat >> $BAG_DIR/pane_${w}_$(date +%H%M%S).log" 2>/dev/null
 done
 say "    pane logs -> $BAG_DIR/pane_*.log"
@@ -454,7 +464,7 @@ if tmux list-windows -t "$SESSION" -F '#W' 2>/dev/null | grep -qx 6i-adaptive; t
   # THE MEASURED MODE reached the predictor too (piece 7): its banner's f1= must be VTOL_TANK_F1
   # (times SLOSH_PRED_F1_SCALE if a deliberate mismatch is being flown)
   if [ -n "${VTOL_TANK_F1:-}" ]; then
-    PF1=$(echo "$ABANNER" | grep -o "f1=[0-9.]*Hz" | tail -1 | grep -o "[0-9.]*")
+    PF1=$(echo "$ABANNER" | grep -o "f1=[0-9.]*Hz" | tail -1 | sed "s/^f1=//; s/Hz$//")   # (grep -o [0-9.]* also took the "1" of "f1")
     WANTF1=$(awk -v f="$VTOL_TANK_F1" -v k="${SLOSH_PRED_F1_SCALE:-1}" 'BEGIN{printf "%.2f", f*k}')
     if [ -z "$PF1" ] || ! awk -v a="$PF1" -v b="$WANTF1" 'BEGIN{exit (a-b<0.006 && b-a<0.006)?0:1}'; then
       echo "[slosh_hil] !! VTOL_TANK_F1=$VTOL_TANK_F1 (x ${SLOSH_PRED_F1_SCALE:-1}) but the adaptive cascade's predictor says f1=${PF1:-<none>} Hz. Not READY."; exit 1
@@ -597,14 +607,14 @@ fi
 # leaves EKF2 on GPS position/velocity (the airframe defaults) instead of the mocap bridge's full EV;
 # VTOL_GPS_HZ sets the sim GPS's rate. Each is verified on the live stack, not assumed from the env:
 if [ -n "${VTOL_GPS_HZ:-}" ]; then
-  GHZ=$(timeout 12 ros2 topic hz /uav_0/fmu/out/vehicle_gps_position -w 40 2>/dev/null | grep -o "average rate: [0-9.]*" | tail -1 | grep -o "[0-9.]*")
+  GHZ=$(timeout 12 ros2 topic hz $HZ_SIM /uav_0/fmu/out/vehicle_gps_position -w 40 2>/dev/null | grep -o "average rate: [0-9.]*" | tail -1 | grep -o "[0-9.]*")
   if [ -z "$GHZ" ] || ! awk -v a="$GHZ" -v b="$VTOL_GPS_HZ" 'BEGIN{exit (a > 0.6*b && a < 1.6*b) ? 0 : 1}'; then
     echo "[slosh_hil] !! VTOL_GPS_HZ=$VTOL_GPS_HZ asked for but PX4's vehicle_gps_position runs at ${GHZ:-<none>} Hz. Not READY."; exit 1
   fi
   say "    sim GPS: $GHZ Hz on PX4's vehicle_gps_position (asked $VTOL_GPS_HZ)"
 fi
 if [ "${CASC_STATE:-mocap}" = px4 ]; then
-  OHZ=$(timeout 12 ros2 topic hz /uav_0/fmu/out/vehicle_odometry -w 40 2>/dev/null | grep -o "average rate: [0-9.]*" | tail -1 | grep -o "[0-9.]*")
+  OHZ=$(timeout 12 ros2 topic hz $HZ_SIM /uav_0/fmu/out/vehicle_odometry -w 40 2>/dev/null | grep -o "average rate: [0-9.]*" | tail -1 | grep -o "[0-9.]*")
   if [ -z "$OHZ" ] || ! awk -v a="$OHZ" 'BEGIN{exit (a > 30) ? 0 : 1}'; then
     echo "[slosh_hil] !! CASC_STATE=px4 but EKF2's vehicle_odometry runs at ${OHZ:-<none>} Hz. Not READY."; exit 1
   fi
@@ -622,7 +632,7 @@ if [ "${CASC_STATE:-mocap}" = px4 ]; then
     say "    safe controller: state source px4"
   fi
   if [ "${EKF_SOURCE:-ev}" = gps ] || [ "${EKF_SOURCE:-ev}" = gpsmag ]; then
-    GPHZ=$(timeout 12 ros2 topic hz /uav_0/fmu/out/vehicle_global_position -w 40 2>/dev/null | grep -o "average rate: [0-9.]*" | tail -1 | grep -o "[0-9.]*")
+    GPHZ=$(timeout 12 ros2 topic hz $HZ_SIM /uav_0/fmu/out/vehicle_global_position -w 40 2>/dev/null | grep -o "average rate: [0-9.]*" | tail -1 | grep -o "[0-9.]*")
     if [ -z "$GPHZ" ]; then
       echo "[slosh_hil] !! EKF_SOURCE=gps but EKF2 publishes no vehicle_global_position (no GPS aiding). Not READY."; exit 1
     fi
@@ -643,7 +653,7 @@ fi
 # sim's synthesised pitot, air-relative since VTOL_WIND). The topic must be alive and each cascade pane
 # must have reported 'airspeed source: px4'; VTOL_WIND / VTOL_TURB must have reached the Isaac pane.
 if [ "${CASC_ASPD:-none}" = px4 ]; then
-  AHZ=$(timeout 12 ros2 topic hz /uav_0/fmu/out/airspeed_validated -w 40 2>/dev/null | grep -o "average rate: [0-9.]*" | tail -1 | grep -o "[0-9.]*")
+  AHZ=$(timeout 12 ros2 topic hz $HZ_SIM /uav_0/fmu/out/airspeed_validated -w 40 2>/dev/null | grep -o "average rate: [0-9.]*" | tail -1 | grep -o "[0-9.]*")
   if [ -z "$AHZ" ] || ! awk -v a="$AHZ" 'BEGIN{exit (a > 5) ? 0 : 1}'; then
     echo "[slosh_hil] !! CASC_ASPD=px4 but PX4's airspeed_validated runs at ${AHZ:-<none>} Hz (SYS_HAS_NUM_ASPD?). Not READY."; exit 1
   fi
@@ -690,6 +700,56 @@ for W in 6h-cascade 6i-adaptive 6j-indi 6k-aindi; do
   say "    $W: running ($ST has a publisher, $((SECONDS - T0)) s)"
 done
 
+# ★ THE LOOP'S CLOCK (2026-11-02), VERIFIED: under SIM_TIME=1 Isaac must say it publishes the simulated clock,
+# /clock must be advancing, and every converted process must have come up on it -- a banner with clock=sim
+# (safe controller, cascades, EV bridge, SMC), the emulator's "simulated clock", the estimator's use_sim_time.
+# One process left on the wall clock is the defect this switch removes, and it would read as a controller fault.
+# ★ PHASE 4's KNOBS (2026-11-02), VERIFIED THE SAME WAY: each one asked for must appear in what Isaac says it applied
+# (render rate, real-time pacing per frame or per physics step, the state node's spin rate, the chase camera).
+_p4_refuse(){ echo "[slosh_hil] !! $1 was asked for but Isaac logged '${CLOCK_LINE:-no [VTOL] clock: line}'. Not READY."; exit 1; }
+[ -n "${SIM_RENDER_HZ:-}" ] && ! echo "$CLOCK_LINE" | grep -q "render $(awk -v h="$SIM_RENDER_HZ" 'BEGIN{printf "%.0f", h}') Hz" \
+  && _p4_refuse "SIM_RENDER_HZ=$SIM_RENDER_HZ"
+[ "${SIM_REALTIME:-}" = 1 ] && ! echo "$CLOCK_LINE" | grep -q "real-time pacing ON\($\|,\)" && _p4_refuse "SIM_REALTIME=1"
+[ "${SIM_REALTIME:-}" = step ] && ! echo "$CLOCK_LINE" | grep -q "real-time pacing ON per physics step" && _p4_refuse "SIM_REALTIME=step"
+[ -n "${SIM_ROS_SPIN_EVERY:-}" ] && [ "$SIM_ROS_SPIN_EVERY" != 1 ] \
+  && ! echo "$CLOCK_LINE" | grep -q "spun every $SIM_ROS_SPIN_EVERY steps" && _p4_refuse "SIM_ROS_SPIN_EVERY=$SIM_ROS_SPIN_EVERY"
+case "${PEGASUS_CHASE_CAM:-1}" in 0|false|False) echo "$CLOCK_LINE" | grep -q "chase camera OFF" || _p4_refuse "PEGASUS_CHASE_CAM=0";; esac
+[ -n "${SIM_RENDER_HZ:-}${SIM_REALTIME:-}${SIM_ROS_SPIN_EVERY:-}" ] && say "    simulator: ${CLOCK_LINE#*clock: }"
+
+if [ "${SIM_TIME:-0}" = 1 ]; then
+  if ! echo "$CLOCK_LINE" | grep -q "simulated (SIM_TIME=1)"; then
+    echo "[slosh_hil] !! SIM_TIME=1 but Isaac logged '${CLOCK_LINE:-no [VTOL] clock: line}'. Not READY."; exit 1
+  fi
+  _clk(){ timeout 10 ros2 topic echo --once /clock 2>/dev/null | awk '/sec:/{if(!s){s=$2}else{n=$2}} END{printf "%.3f", s + n * 1e-9}'; }
+  C1=$(_clk); sleep 2; C2=$(_clk)
+  if ! awk -v a="${C1:-0}" -v b="${C2:-0}" 'BEGIN{exit (b > a && a > 0) ? 0 : 1}'; then
+    echo "[slosh_hil] !! SIM_TIME=1 but /clock is not advancing (${C1:-none} -> ${C2:-none}). Not READY."; exit 1
+  fi
+  for W in 6-geometric 6h-cascade 6i-adaptive 6j-indi 6k-aindi 4b-ev 5-smc; do
+    tmux list-windows -t "$SESSION" -F '#W' 2>/dev/null | grep -qx "$W" || continue
+    if ! tmux capture-pane -p -J -S - -t "$SESSION:$W" 2>/dev/null | grep -q "clock=sim"; then
+      echo "[slosh_hil] !! SIM_TIME=1 but $W did not come up on the simulated clock (no clock=sim in its banner). Not READY."; exit 1
+    fi
+  done
+  if ! tmux capture-pane -p -J -S - -t "$SESSION:3-mocap" 2>/dev/null | grep -q "simulated clock"; then
+    echo "[slosh_hil] !! SIM_TIME=1 but the mocap emulator is not publishing on the simulated clock. Not READY."; exit 1
+  fi
+  # the estimator logs nothing about its clock, and `ros2 param get` against a fresh graph timed out in 7 of 9
+  # launches (2026-11-02): check the switch on its own command line instead -- deterministic, and it is the
+  # launcher's handoff that this verifies
+  if ! pgrep -fa "indoor_state_estimator_node" 2>/dev/null | grep -q "use_sim_time:=true"; then
+    echo "[slosh_hil] !! SIM_TIME=1 but the state estimator was not started with use_sim_time:=true. Not READY."; exit 1
+  fi
+  # the ground station (when it is up: scripted flights close it) must have been started on the same clock
+  for _gp in $(pgrep -f "single_drone_ground_control.py" 2>/dev/null); do
+    case "$(cat /proc/$_gp/comm 2>/dev/null)" in python*) ;; *) continue ;; esac   # not the pane's bash -c wrapper
+    if ! tr '\0' '\n' < /proc/$_gp/environ 2>/dev/null | grep -qx "GS_SIM_TIME=1"; then
+      echo "[slosh_hil] !! SIM_TIME=1 but the ground station (pid $_gp) was not started with GS_SIM_TIME=1. Not READY."; exit 1
+    fi
+  done
+  say "    clock: simulated -- /clock ${C1} -> ${C2} s, every loop process on it${SIM_THROTTLE_MS:+ (throttle ${SIM_THROTTLE_MS} ms/step)}"
+fi
+
 # THE BAG MUST EXIST (2026-09-15): the cold-start launcher runs under `set -u` and an unbound variable
 # aborts it half-way -- Isaac, PX4 and the controllers were up (started before the abort), every
 # check above passed, the flight landed, and there was NO bag: the 10-bag window is started near the
@@ -707,7 +767,7 @@ say "    recording: $BAG_DIR/$BAG"
 printf '%s  model=%-10s branch=%-18s commit=%-9s dirty=%-3s bag=%s\n' \
   "$(date '+%Y-%m-%d %H:%M:%S')" \
   "$([ "$WANT_SLOSH" = 1 ] && echo VTOLSlosh || echo VTOL)" \
-  "$BRANCH" "$COMMIT" "$DIRTY" "$BAG_DIR/$BAG  cascade=$(basename "${CASC_NODE_PY:-nmpc_cascade_node.py}")  water=${VTOL_TANK_KG}kg tank=${VTOL_TANK} tank_R=${VTOL_TANK_R:-0.0414} tank_dx=${VTOL_TANK_DX} l1=${CASC_L1} state=${CASC_STATE:-mocap}${GEO_STATE:+ geo_state=$GEO_STATE} af=$AF_DIGEST ekf=${EKF_SOURCE:-ev}${VTOL_GPS_HZ:+ gps_hz=$VTOL_GPS_HZ}${VTOL_GPS_SIGMA:+ gps_sigma=$VTOL_GPS_SIGMA} aspd=${CASC_ASPD:-none}${HW:+ hw=$HW}${VTOL_WIND:+ wind=$VTOL_WIND}${VTOL_TURB:+ turb=$VTOL_TURB}${ADAPTIVE_NODE_PY:+ anode=$(basename "$ADAPTIVE_NODE_PY")}${ABANNER:+  adaptive: $ABANNER}${IBANNER:+  $IBANNER}${JBANNER:+  indi: $JBANNER}${JREF:+  indi_ref: $JREF}" >> "$LAUNCH_LOG"
+  "$BRANCH" "$COMMIT" "$DIRTY" "$BAG_DIR/$BAG  cascade=$(basename "${CASC_NODE_PY:-nmpc_cascade_node.py}")  water=${VTOL_TANK_KG}kg tank=${VTOL_TANK} tank_R=${VTOL_TANK_R:-0.0414} tank_dx=${VTOL_TANK_DX} l1=${CASC_L1} simtime=${SIM_TIME:-0}${SIM_THROTTLE_MS:+ throttle_ms=$SIM_THROTTLE_MS}${SIM_RENDER_HZ:+ render_hz=$SIM_RENDER_HZ}${SIM_REALTIME:+ realtime=$SIM_REALTIME}${SIM_ROS_SPIN_EVERY:+ ros_spin_every=$SIM_ROS_SPIN_EVERY}${PEGASUS_CHASE_CAM:+ chase_cam=$PEGASUS_CHASE_CAM}${BAG_BEST_EFFORT:+ bag_best_effort=$BAG_BEST_EFFORT} state=${CASC_STATE:-mocap}${GEO_STATE:+ geo_state=$GEO_STATE} af=$AF_DIGEST ekf=${EKF_SOURCE:-ev}${VTOL_GPS_HZ:+ gps_hz=$VTOL_GPS_HZ}${VTOL_GPS_SIGMA:+ gps_sigma=$VTOL_GPS_SIGMA} aspd=${CASC_ASPD:-none}${HW:+ hw=$HW}${VTOL_WIND:+ wind=$VTOL_WIND}${VTOL_TURB:+ turb=$VTOL_TURB}${ADAPTIVE_NODE_PY:+ anode=$(basename "$ADAPTIVE_NODE_PY")}${ABANNER:+  adaptive: $ABANNER}${IBANNER:+  $IBANNER}${JBANNER:+  indi: $JBANNER}${JREF:+  indi_ref: $JREF}" >> "$LAUNCH_LOG"
 
 say "READY -- $([ "$WANT_SLOSH" = 1 ] && echo "TANK MODEL (VTOLSlosh, tank $([ -n "$TANK_LINE" ] && echo MOUNTED || echo none))" || echo 'baseline VTOL') confirmed in Isaac."
 say "        bag $BAG_DIR/$BAG   provenance appended to $LAUNCH_LOG"

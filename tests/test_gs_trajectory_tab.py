@@ -427,4 +427,24 @@ assert tab._fm["phase"] == "backtrans", tab._fm["phase"]
 print("RTH that never stops -> forced back-transition, not a hover handover at 16 m/s OK")
 tab._fm = None
 
+# THE LAND POLL NEVER FORCE-DISARMS IN THE AIR (2026-11-02). It sent the forced disarm (MAVLink 21196) after 240
+# polls (120 s) at ANY altitude -- its own comment claimed z < 0.25 m. Now the timeout stops the poll and says so,
+# and the forced disarm goes out only with the vehicle on the ground and still.
+sent = []
+_send, _stop = tab._send_cmd, tab._stop_auto_arm
+tab._send_cmd = lambda *a: sent.append(a)
+tab._stop_auto_arm = lambda: None
+tab._mocap_pos = np.array([3.0, 4.0, 6.0]); tab._mocap_vel = np.array([0.0, 0.0, -0.3])
+tab._on_land(); tab._land_timer.stop()             # the poll is driven by hand below
+for _ in range(241):
+    tab._land_poll()
+assert not any(len(a) > 2 and a[2] == 21196.0 for a in sent), sent
+assert "NOT disarming" in tab.lbl_veh.text(), tab.lbl_veh.text()
+sent.clear()
+tab._mocap_pos = np.array([3.0, 4.0, 0.1]); tab._mocap_vel = np.zeros(3)
+tab._on_land(); tab._land_timer.stop(); tab._land_poll()
+assert any(len(a) > 2 and a[2] == 21196.0 for a in sent) and "disarmed" in tab.lbl_veh.text(), (sent, tab.lbl_veh.text())
+tab._send_cmd, tab._stop_auto_arm = _send, _stop
+print("land poll: 120 s still in the air -> no disarm, says so; on the ground -> forced disarm OK")
+
 print("\nALL GUI SMOKE CHECKS PASSED")

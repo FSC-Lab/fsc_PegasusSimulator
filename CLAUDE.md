@@ -2,6 +2,153 @@
 # Plan: https://claude.ai/code/artifact/7d8de8f4-dde5-4efa-b16e-fc97fb217d78
 # This section exists only on the `slosh` branch. `pre-slosh` is the baseline.
 
+# ★★★★ 2026-11-30: EVERY REPO OF THE BUILD IS ON GITHUB (FSC-Lab), PAIRED BRANCHES, TAGS pre-slosh + hw-transfer-1.
+| repo | branch | note |
+|---|---|---|
+| FSC-Lab/fsc_PegasusSimulator (PUBLIC) | `slosh` | this repo |
+| FSC-Lab/fsc_autopilot_ros2 (private) | `slosh` | **HISTORY REWRITTEN before its first push**: grafted onto upstream master 97547cb (the local repo was a zip import with no history) and 31 CasADi JIT temporaries (383 MB) stripped. **Every controller hash quoted in this file is the OLD one -- resolve it with `docs/history_rewrite_20261130_commit_map.txt` in that repo.** Backup of the old history: `~/envs/repo_backups/fsc_autopilot_ros2-master_pre-rewrite_20261130.bundle`. |
+| FSC-Lab/fsc_autopilot_ros2_msgs | `slosh` | the local variant (VehicleInfo without Header, the srv glob in CMakeLists), grafted onto upstream 7cb4edb so the branch's diff is exactly how it differs |
+| FSC-Lab/isaacsim_optitrack_ros2_emulator | `slosh` | upstream 390b7a4 + the use_sim_time timer and the MOCAP STALL watchdog |
+| FSC-Lab/ros2_ground_station_gui | `vtol-cascade-work` | upstream `main` has moved 18 commits past its base |
+| FSC-Lab/fsc_drone_state_estimator_ros2 (private) | `master` | unmodified |
+Push over SSH (the key is the lab member Logical12345; `gh` is logged in as Logical-UofT, read-only in FSC-Lab). NOT in any
+repo: the CAD meshes `~/vtol_cad_usd` (27 MB; without them the CAD airframe renders as boxes), the build-plan workbook
+`~/Downloads/VTOL_Building_Plan.xlsx`, the bags. The 4101 airframe PX4 boots (its ROMFS copy) differs from
+`px4/airframes/4101_fsc_quad_tiltrotor` here (SYS_HAS_NUM_ASPD 0, CA_SV_TL*_CT 0 vs 1/1) -- not yet reconciled.
+
+
+# ★★★★★ 2026-11-02: SIM_TIME=1 -- ONE CLOCK FOR THE WHOLE LOOP. THE SIMULATOR'S TIME (= PX4's) IS NOW THE ONLY
+# CLOCK EVERY LOOP PROCESS RUNS ON, AND THE HIL FLIGHT NO LONGER DEPENDS ON HOW FAST ISAAC RUNS. Opt-in; default =
+# today's behaviour byte for byte (identity hashes steso 03d9a349..., IMU 4a557a30... unchanged; suites green both ways).
+**THE AUDIT (user's ask: make the loop independent of simulator speed).** RTF over full runs (PX4 stamps vs bag time):
+09-23 0.81 (10 s windows 0.77-0.85), 10-27 0.42, 10-29 0.38 (0.32-0.45; the user's CPU batch), 10-29 C++ 0.58. Wall per
+4 ms physics step is BIMODAL: 74% of steps ~2.7 ms (physics + scripting fit the budget), every 4th carries the 60 Hz GUI
+render (8-16 ms, 56% of the wall time, unloaded). Only Isaac and PX4 were on simulated time (PX4 SITL IS lockstepped:
+`ENABLE_LOCKSTEP_SCHEDULER`, its clock = `HIL_SENSOR.time_usec` = Pegasus's accumulated physics dt). EVERYTHING ELSE
+was wall: Isaac's own /state stamps, the mocap emulator (a 120 Hz `create_wall_timer` re-sending the latest state: 16% of
+samples repeats at RTF 0.81, 39% at 0.38), every Python controller (cascade inner dt = `perf_counter` deltas, 8.3 ms per
+tick while the plant moved a median 4 ms at RTF 0.38), the C++ autopilot (`create_wall_timer` 100/250 Hz), the GS, the
+drivers, the recorder. Consequences at RTF ρ: ramps 1/ρ steeper in plant time, observers read -(1-ρ) of the commanded
+moment as a disturbance, INDI's effectiveness read ρx, delay compensation 1/ρ too long, GUIDE times and cruise windows
+fired ρx early. **The plan-aircraft HIL flights of 10-27/10-29 (RTF 0.38-0.42) flew a 4.1 s transition and a 4.6 s
+stop where the design (and the gate) is 9.3 s / 10.2 s -- their timing numbers are not hardware-representative.**
+**THE SWITCH: `SIM_TIME=1` on any launcher (start_slosh_hil.sh / run_slosh_flight.sh / restart_hil.sh /
+start_vtol_smc_hil.sh / start_vtol_fsc_hil.sh), written INLINE into every pane.** Simulator: `logic/sim_clock.py`
+(advanced by the PX4 backend with the very time_usec it sends PX4), the ROS 2 backend publishes /clock every physics
+step and stamps every message with it (ROS time == PX4 hrt exactly), the HIL watchdog (0.25 s) and spool-up window
+(2.5 s) run on it; scene 03 logs `[VTOL] clock: simulated`. Controllers: `px4_vtol_direct_actuator/loop_clock.py`
+(`LoopClock`: on hardware every method IS the wall call it replaced; under use_sim_time the node's ROS clock) in the
+safe controller, the cascade base + IMU variant (inner dt from the sample's own stamp; slow-loop dt measured once per
+tick; outer thread paced and its solve timed on the clock), SMC; banners say `clock=sim`. C++: one timer factory each
+in the autopilot (`makeLoopTimer`) and the mocap emulator (`use_sim_time` launch arg). Estimator (not under git): run
+with `-p use_sim_time:=true` directly. Drivers: `fly_transition.py / fly_fsc_cpp.py / fly_mission.py --sim-time` (every
+window, GUIDE T, hold on the clock; wait for the first /clock). Recorder `--use-sim-time` (bag time = sim time).
+`restart_hil.sh` cold-starts any SIM_TIME=1 stack or one launched on the other clock (its warm path restarts Isaac
+-- /clock from 0 -- under surviving panes). READY verifies Isaac's line, /clock advancing, `clock=sim` in every
+converted pane, the emulator's "simulated clock", the estimator's command line, and measures rate gates on the clock
+(`ros2 topic hz -s`); refused with HW=1. fly_slosh_mission reads `simtime=` off the READY line (driver gets
+--sim-time, EKF settle is a `dwell` on the clock, driver cap 5400 s wall). Results rows carry `simtime=1`.
+PX4: unchanged (lockstep stays on; `UXRCE_DDS_SYNCT=0` stays -- the agent's timesync reference is wall epoch). The
+Pegasus-side actuator handshake stays off (its recorded deadlock is inside PX4/Pegasus, unchanged by this).
+**VALIDATED (plan A, tank cascade, straight 800 m + BT, `scripts/rtf_invariance.sh`, scored in PLANT time by
+`scripts/ana_rtf_invariance.py`; RTF per run by `scripts/clock_rtf_sampler.py`; `SIM_THROTTLE_MS` = Isaac sleeps per step):**
+rates against /clock all nominal (clock/state 250, mocap 120 no repeats, inner 120, slow 50, status 12.5, safe 200, PX4
+out ~100; the outer 17.7 solves/s vs 20 = its original pacing, which never counted the reference build, + /clock's 4 ms
+quantum). SIM_TIME=1, 3 runs at RTF 0.88-0.92 + 3 at 0.305-0.307: **6/6 LANDED 0.03-0.04 m, transition 9.28-9.36 s,
+cruise V rms 0.098-0.099, BT pitch 11.7-12.5, stop 10.05-10.93 s, front p95 0.79, 0 solve failures -- the offline gate
+on the same mission: 9.30 s / 0.096 / 12.5 / 10.2 s / 0.78 / 0.** SIM_TIME=0 on the same mission: RTF 0.88 x2 landed but
+shifted (transition 8.1-8.2 s, stop 9.0 s at x 590 vs 670, cruise z rms 2-5x, elevator pinned 0.27-0.29 s, 1-2 fails);
+**RTF 0.31 x2 CRASHED** -- the safe controller's wall-timed climb ran at 6.5 m/s (designed 2), overshot to 32.8 m and
+limit-cycled at +-34 deg / +-9 m for 100 s, the cascade engaged on a moving aircraft (touchdown 220 m short). Same
+code, same RTF on SIM_TIME=1: the hold held pitch sd 0.4 deg, 0.2 m. Tests: switch off 39/39 + test_loop_clock (new,
+mutation-checked: a wall read put back FAILS), switch on 40/40 (the boot test boots all 10 variants on a 0.4x /clock);
+the two live-stack GS tests refuse without a stack either way.
+**WHAT STAYS WALL, AND WHAT IT COSTS:** controller compute and DDS transport are real wall time, so at RTF ρ the plant
+sees them ρx shorter (a 50 ms wall loop delay = 20 ms of plant time at 0.4); at today's unloaded RTF ~0.9 that is ~10%.
+**THE GROUND STATION, CONVERTED (after approval):** `ROS_Node/gs_clock.py` (GS repo) -- `now()` and `tick(key, nominal)`;
+`GS_SIM_TIME=1` (both launchers set it from SIM_TIME; READY reads the running GS python's /proc environ) creates the
+GUI's node with use_sim_time and puts the auto mission's phase timeouts, playback, fly-to-point legs, the BT and land
+polls and the staged STOP on /clock. Unset: `now()` = time.time() and a tick = its nominal interval, exactly as before.
+Liveness checks stay wall. NOT converted: the legacy nodes (6b-6g, 7: nmpc_full/nmpc6/so3/...; standby only), the
+offline gate (already plant-time). **FOUND ON THE WAY:** (1) **FIXED:** the gate's `--rtf` was INVERTED (`DTP = DT / RTF`
+advanced the plant FASTER than the controller) -- now `DT * RTF`; the 09-14/09-16 "RTF 0.85/0.86" gate cells modelled
+RTF ~1.17, re-run them before quoting; (2) **FIXED:** the GS land poll force-disarmed after 120 s AT ANY ALTITUDE
+(hardware too) -- it now disarms only on the ground (z < 0.25, speed < 0.4) and otherwise stops polling and says "NOT
+disarming; land or disarm manually" (`test_gs_trajectory_tab.py`, mutation-checked); (3) NOT FIXED: two publishers on
+/fmu/in/vehicle_visual_odometry (EV bridge + estimator); (4) docs/direct_actuator_offboard.md said PX4 uses the raw stamp
+with SYNCT=0 -- it clamps to `min(ts - offset, now)` (corrected). Launch: `SIM_TIME=1 FSC_AIRFRAME_ID=.../airframe_plan_A.cfg VTOL_TANK=slosh ...
+bash scripts/run_slosh_flight.sh`.
+**PHASE 4 -- REAL TIME (same day, after approval). FIVE OPT-IN KNOBS ON THE ISAAC PANE, ALL OFF BY DEFAULT, NONE TOUCHES
+THE PHYSICS STEP OR A CONTROLLER:** `SIM_RENDER_HZ` (rendering_dt only), `PEGASUS_CHASE_CAM=0` (existing; now forwarded,
+default ON), `SIM_ROS_SPIN_EVERY=N` (the state publisher's rclpy spin every N steps -- ONLY a backend with no
+subscriptions; publishing is immediate either way), `SIM_REALTIME=1` (pace per rendered frame) / `=step` (pace every
+PHYSICS STEP: hold each step's end to its real-time slot, catch up at most one rendered frame after a render
+(`SIM_REALTIME_CATCHUP_MS`), never sprint further) -- the frame pacer lets 25 steps run as one burst (/clock at ~1.4x
+inside it), the step pacer gives a uniform 1x clock. Diagnostics: `SIM_FRAME_LOG=<csv>` (per frame + `<csv>.steps.csv`
+per physics step, net of pacer sleep; `scripts/ana_frame_log.py`), `SIM_STEP_PROFILE=<s>` (cProfile of the physics
+thread), `SIM_STALL_LOG=1` (times every backend call / sensor / ROS publish in a step, logs > 50 ms), the mocap emulator's MOCAP STALL watchdog (log only; emulator repo), pane logs now also for 3-mocap, 6-geometric and 10-bag. READY refuses
+unless Isaac's clock line reports every knob asked for. Runner `FRAME_LOGS=1 scripts/rtf_invariance.sh`.
+**WHERE THE TIME GOES** (cProfile, plan A, SIM_TIME=1): per 16 ms frame at render 60: 19.6 ms = C++ core (render +
+PhysX + kit) 7.3, Python physics callbacks ~5 (1.25 ms per step: the ROS 2 state backend's per-step spin_once 0.3-0.45,
+its publishes 0.56, vehicle state 0.49, sensors 0.47 -- the magnetometer 0.21), chase camera 1.4. The render step costs
+10.5-14 ms; an ordinary physics step 2.5 ms idle, **3.7-4.0 ms with the user's CCM batch on 10 of the 12 cores** (load
+15-20) -- so under that batch no render rate alone reaches real time. Spinning the state node every 25 steps bought
+~0.8 ms per step at load ~19 (3.99 -> 3.20).
+**★ THE STALL THAT CRASHED A PACED FLIGHT -- FOUND AND FIXED IN THE HARNESS.** Writers on the loop (Isaac's /clock and
+state publishers, the mocap emulator) intermittently BLOCKED inside publish() for ~0.33 s (and ~2 s), on a 3 s grid of
+wall time, 0-8 times a flight in EVERY clock mode (24 bags of the day, wall runs included: 25 mocap gaps of 290-384 ms).
+Named by `SIM_STALL_LOG=1` ("STALL 302 ms in ROS2Backend._clock_pub.publish", "2001 ms in pose_pub.publish") and the
+emulator's watchdog ("337 ms wall, 12 ms node clock" = the emulator stopped while the sim ran on). TRIGGER: the HARNESS's
+own short-lived DDS participants -- the mission script's `ros2 topic echo --once` (/clock every 1-3 s in the EKF dwell,
+/uav_0/mocap every 12 s in the flight supervisor: the in-flight gaps sat exactly 12 s apart) and the driver's
+`ros2 param set` (at decel_now = the back-transition onset). The recorder's reliable QoS was NOT it (`BAG_BEST_EFFORT=1`
+made the recorder best-effort: stalls unchanged; the knob stays, off). Mechanism inside Fast DDS not proven (3 s = its
+participant announcement / heartbeat period; Isaac bundles its own ROS 2 libraries; a bare repro with system ROS did
+not block). Effect: a 0.35 s mocap gap in SIM time trips the cascade's `state_stale_s` 0.2 -> `safe_hover` = ROTORS UP:
+p4acc2_2 (paced) got it at V 14.2 / tilt 65 in the corridor and CRASHED; p4acc_rt_1 got two in cruise (tilt 90 -> 42).
+**FIX (simtime=1 only; the wall path keeps its CLI reads):** `scripts/loop_watch.py` = ONE long-lived best-effort reader
+of /clock and the mocap for the whole run; fly_slosh_mission.sh's dwell and supervisor read its file;
+fly_transition.py `--sim-time` sets parameters through its own node's service client (CLI-typed, no yaml -- the
+driver's isaac_env python has none: the first attempt raised at decel_now and left 3 aircraft cruising; any error now
+falls back to the CLI). **VALIDATED, 3 paced runs: 0 mocap gaps anywhere, 0 stalls in flight** (one ~2 s Isaac /clock
+block per run remains, 21-35 s BEFORE arming, during READY's / the pre-flight checks' CLI calls: the whole sim freezes
+with it -- harmless). `scripts/ana_mocap_gaps.py <bag>` flags any gap that falls while a cascade flies.
+**ACCEPTANCE, `SIM_RENDER_HZ=10 SIM_ROS_SPIN_EVERY=25 PEGASUS_CHASE_CAM=0 SIM_REALTIME=step` (load 6-7):** RTF 1.000 in
+every 10 s window (3/3); ORDINARY physics steps p50 2.5 ms, **p99 3.51-3.55 ms < 4 ms** (0.17-0.24% over); the step
+that also carries the render p50 10.2-10.5 / p99 12.7-14.2 ms (Isaac renders on the physics thread: no setting makes
+that step fit 4 ms; the step pacer catches it up within the next frame); the simulation <= 9-10.5 ms behind real time
+at p99 (worst 17-20 ms); frame work p99 78-81 ms of 100. Under the user's CCM batch (load 15-20) the ordinary step was
+3.7-4.0 ms and its p99 4.2-4.5: real time then holds only through the pacer's catch-up. Unpaced, the same config ran
+RTF 1.28. Plant-time metrics = Phase 3 (transition 9.28-9.36 s, cruise V rms 0.099-0.100, z rms 0.043-0.046, BT z min
+30.02, front p95 0.79, landed 0.02 m) on 2 of 3; the third had ONE outer solve failure at the end of the transition
+(V 16.26 overshoot -> transition 9.68 s, cruise V rms 0.115). 2 such failures in ~10 paced runs vs 0 in 13 unpaced:
+consistent with real time handing the plant the controller's real compute delay (at RTF 0.3 a 15 ms solve was 4.5 ms
+of plant time) -- the paced runs are the hardware-like ones. Cruise length (31-34 s) moves with the driver's command
+latency, not the dynamics. **STILL OPEN, for the flight lead:** the stale-state interlock's action -- rotors up is right
+in a hover and fatal at 14 m/s; a 0.35 s mocap dropout mid-transition on HARDWARE does the same.
+**EVERY CONTROLLER ON THE NEW CLOCK (same evening, "fly all of them"; plan A, straight 800 m + BT; flights scored in
+plant time by ana_rtf_invariance.py, each against ITS OWN gate on the same mission: `scripts/ctrl_mission_gate.sh` +
+`scripts/ana_gate_mission.py`, results `~/flight_bags/rtf_invariance/gate/`; flights `VARIANT=<v> scripts/rtf_invariance.sh`,
+bag lists `ctl_<v>_{sim,rt}*.bags`).** transition s / BT peak pitch / solve fails, gate -> simulated clock -> paced real time:
+adaptive STESO 9.30/12.5/0 -> 9.36/12.0/0 -> 9.36/12.2/0; adaptive IMU 9.30/12.5/0 -> 9.35/12.0/0 -> 9.36/11.8/1; INDI
+9.0/14.3/3 -> 9.12-9.28/14.5-15.3/1-2 (2 runs) -> 9.28/11.6-12.4/1 (2); adaptive INDI 9.3/14.1/0 -> 9.12/10.8/0 -> 9.20/12.9/2;
+all landed 0.01-0.03 m; time to 4 m/s after the decel 7.8-8.0 s everywhere (gate 7.9-8.0). The INDI family's cruise
+wander (its weak flight-path damping, 09-23) came and went: V rms 0.07-0.35 against the gates' 0.08 (aindi) / 0.28
+(indi); 2 of 3 simulated-clock runs wandered, 0 of 3 real-time ones -- scatter, not attributed. **The C++ autopilot
+(`scripts/run_fsc_cpp_flight.sh`, CAD file, the 10-29 mission): simulated clock / paced / wall clock at RTF 0.98 --
+holds 0.029 / 0.029 / 0.028 m, climb overshoot 0.30 / 0.30 / 0.29, landed 0.00 all three** (the 10-29 reference's
+0.038 m / 0.14 was flown on the wall clock at RTF 0.575). **THE ONE CONTROLLER THAT DIFFERS: the BASE cascade
+(`nmpc_cascade_node`, CASC_NODE_PY=base):** gate BT 18.0 / 2 fails; simulated clock 18.7 / 2, 18.4 / 3 (2 of 2 clean);
+paced real time **CRASHED** (24.9 deg at V 13.9, the solver failing, tilt frozen at 30, into the ground), **37.0 deg /
+31 fails then recovered**, 20.2 / 2 clean. Its old back-transition schedule is the 09-13 KNIFE-EDGE (pitch past the
+CL peak while the wing still carries the weight; with sensor noise its gate lost 2 of 16 seeds); the noiseless gate
+does not lose it even at +20 ms of transport (19.0 deg at lat 0.05), and the outer's solve is ~16 ms of plant time
+paced vs ~12 unpaced -- mechanism not identified, 3 flights. The tank node's re-sequenced back-transition (what the
+plan launcher flies) does not have the knife-edge. **Two harness bugs the campaign found, fixed:** start_slosh_hil.sh's
+predictor-f1 READY check (09-16) read `f1=1.10Hz` as "1\n1.10" (`grep -o [0-9.]*` also took the "1" of "f1") and
+refused EVERY launch with VTOL_TANK_F1 set and the adaptive window up -- never hit before, every such flight had
+ADAPTIVE=0; rtf_invariance.sh listed the previous flight's bag for a launch that never reached READY.
+
 
 # ★★★★★ 2026-10-27: THE BUILD PLAN'S AIRCRAFT IS IN THE SIM -- ONE AIRFRAME FILE BUILDS THE PLANT AND FEEDS
 # EVERY CONTROLLER (FSC_AIRFRAME_ID). AND ON THE WAY: SINCE 2026-09-17 EVERY HIL FLIGHT FLEW ITS NACELLES ~10 deg

@@ -27,6 +27,7 @@ import time
 import numpy as np
 import rclpy
 from rclpy.node import Node
+from rclpy.parameter import Parameter
 from rclpy.qos import (QoSProfile, QoSReliabilityPolicy, QoSDurabilityPolicy,
                        QoSHistoryPolicy, qos_profile_sensor_data)
 from std_msgs.msg import String
@@ -51,6 +52,20 @@ _AF = load_airframe()
 AERO = _aero_mod.VTOLAerodynamics(_aero_mod.aero_config_from_airframe(_AF))
 WEIGHT = (float(_AF.mass.airframe_kg) + float(os.environ.get("VTOL_TANK_KG", "0.502") or 0.502)) * 9.81
 TILT_MAX = float(_AF.tilt.max_deg); TILT_MIN = float(_AF.tilt.min_deg)
+
+# ★ THE LOOP'S CLOCK (2026-11-02). --sim-time (SIM_TIME=1 on the launcher): every duration this driver measures --
+# the phase windows, stage holds, the GUIDE plan's T, the telemetry's sample time -- runs on the simulator's
+# /clock (the node gets use_sim_time), the clock the plant, PX4 and every controller then run on. A wall-clock
+# driver at RTF 0.4 flew the GUIDE plan 2.5x early and ended a 70 s cruise window after 27 s of flight.
+# Default: the wall clock, exactly as before.
+SIM_TIME = False
+_CLOCK_NODE = None
+
+
+def now():
+    if SIM_TIME:
+        return _CLOCK_NODE.get_clock().now().nanoseconds * 1e-9 if _CLOCK_NODE is not None else 0.0
+    return time.time()
 _ROT = {k: _AF.rotors.per_rotor(k) for k in ("max_thrust", "prop_d", "prop_j0", "omega_max")}
 
 
@@ -78,7 +93,8 @@ def quat_R(q):
 
 class Flight(Node):
     def __init__(self, ns, cid="cascade"):
-        super().__init__("fly_transition")
+        super().__init__("fly_transition",
+                         parameter_overrides=[Parameter("use_sim_time", value=True)] if SIM_TIME else [])
         qos = QoSProfile(reliability=QoSReliabilityPolicy.BEST_EFFORT,
                          durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
                          history=QoSHistoryPolicy.KEEP_LAST, depth=1)
@@ -154,7 +170,7 @@ class Flight(Node):
         roll = math.degrees(math.atan2(self.R[2, 1], self.R[2, 2]))
         pitch = math.degrees(math.asin(float(np.clip(self.R[2, 0], -1, 1))))   # nose-up +
         yaw = math.degrees(math.atan2(self.R[1, 0], self.R[0, 0]))
-        return dict(t=time.time(), p=self.p.copy(), V=V, vz=float(self.v[2]),
+        return dict(t=now(), p=self.p.copy(), V=V, vz=float(self.v[2]),
                     aoa=math.degrees(AERO.last_state.alpha) if V > 1.0 else 0.0,
                     tilt=float(np.clip(float(self.srv[0]) * TILT_MAX, TILT_MIN, TILT_MAX)),
                     thrust=self._rotor_newtons(vb),
@@ -171,12 +187,12 @@ class Flight(Node):
 
 
 def spin(n, secs, fn=None, hz=5.0):
-    t = time.time()
+    t = now()
     last = 0.0
-    while rclpy.ok() and time.time() - t < secs:
+    while rclpy.ok() and now() - t < secs:
         rclpy.spin_once(n, timeout_sec=0.02)
-        if fn and time.time() - last > 1.0 / hz:
-            last = time.time()
+        if fn and now() - last > 1.0 / hz:
+            last = now()
             r = fn()
             # a numpy bool is a "done" too. `fn() is True` alone never fired for the climb's settle test,
             # the touchdown test (`n.p[2] < 0.35`) or the back-transition's stop: every flight before
@@ -214,6 +230,11 @@ def pset(node, name, value):
     spinning (a cascade still compiling its solver) never answers, and the bare subprocess.run
     raised TimeoutExpired in the abort path -- the driver died and left the aircraft to PX4's
     offboard-loss failsafe (2026-10-29, bag slosh_20261029_121144)."""
+    if SIM_TIME and _CLOCK_NODE is not None:
+        try:
+            return _pset_inproc(node, name, value)
+        except Exception as e:      # never let a parameter set kill the driver in flight: fall back to the CLI
+            print(f"  !! in-process set {node} {name} {value} failed ({e!r}) -- using ros2 param set")
     import subprocess
     try:
         subprocess.run(["ros2", "param", "set", node, name, str(value)], capture_output=True, timeout=10)
@@ -221,6 +242,54 @@ def pset(node, name, value):
     except subprocess.TimeoutExpired:
         print(f"  !! ros2 param set {node} {name} {value}: no answer in 10 s (the node is not spinning)")
         return False
+
+
+_PSET_CLIENTS = {}
+
+
+def _pset_inproc(node, name, value):
+    """--sim-time: the same parameter set through THIS node's service client instead of a `ros2 param set` process.
+    Every CLI call is a new DDS participant, and participants coming and going while the loop flies were found to
+    block the stack's writers for ~0.33-2 s (Isaac's /clock and state publishers, the mocap emulator; 2026-11-02) --
+    a 0.35 s mocap gap trips the cascade's stale-state interlock. The value is typed as the CLI types a scalar (YAML:
+    true/false, an integer, a float, else a string) -- without yaml, which the driver's interpreter does not have."""
+    import re
+    from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
+    from rcl_interfaces.srv import SetParameters
+    cli = _PSET_CLIENTS.get(node)
+    if cli is None:
+        cli = _PSET_CLIENTS[node] = _CLOCK_NODE.create_client(SetParameters, f"{node}/set_parameters")
+    if not cli.wait_for_service(timeout_sec=10.0):
+        print(f"  !! set {node} {name} {value}: no parameter service in 10 s (the node is not spinning)")
+        return False
+    v = str(value).strip()
+    if v.lower() in ("true", "false"):
+        x = v.lower() == "true"
+    elif re.fullmatch(r"[+-]?\d+", v):
+        x = int(v)
+    else:
+        try:
+            x = float(v)
+        except ValueError:
+            x = v
+    pv = ParameterValue()
+    if isinstance(x, bool):
+        pv.type, pv.bool_value = ParameterType.PARAMETER_BOOL, x
+    elif isinstance(x, int):
+        pv.type, pv.integer_value = ParameterType.PARAMETER_INTEGER, x
+    elif isinstance(x, float):
+        pv.type, pv.double_value = ParameterType.PARAMETER_DOUBLE, x
+    else:
+        pv.type, pv.string_value = ParameterType.PARAMETER_STRING, str(value)
+    fut = cli.call_async(SetParameters.Request(parameters=[Parameter(name=name, value=pv)]))
+    rclpy.spin_until_future_complete(_CLOCK_NODE, fut, timeout_sec=10.0)
+    if not fut.done():
+        print(f"  !! set {node} {name} {value}: no answer in 10 s (the node is not spinning)")
+        return False
+    r = fut.result().results[0]
+    if not r.successful:
+        print(f"  !! set {node} {name} {value}: refused ({r.reason})")
+    return True
 
 
 def main():
@@ -257,11 +326,24 @@ def main():
                          '"10:wp 400 0 400 300 0 300;90:rth". With an rth the node brakes itself: '
                          'the cruise ends when it has stopped and the driver skips its own '
                          'back-transition; land at --land-x/y (home).')
+    ap.add_argument("--sim-time", action="store_true",
+                    help="time every window on the simulator's /clock (use_sim_time) -- SIM_TIME=1 stacks")
     a = ap.parse_args()
+    global SIM_TIME, _CLOCK_NODE
+    SIM_TIME = a.sim_time
 
     rclpy.init()
     n = Flight(a.ns, a.controller)
-    n.t0 = time.time()
+    _CLOCK_NODE = n
+    if SIM_TIME:
+        # no /clock yet reads 0; a window started on 0 would end the instant the clock arrives
+        t_wall = time.time()
+        while rclpy.ok() and n.get_clock().now().nanoseconds == 0:
+            rclpy.spin_once(n, timeout_sec=0.1)
+            if time.time() - t_wall > 60.0:
+                print("--sim-time but no /clock in 60 s -- is the stack on SIM_TIME=1?"); sys.exit(2)
+        print(f"clock: simulated (/clock {n.get_clock().now().nanoseconds * 1e-9:.1f} s)")
+    n.t0 = now()
     spin(n, 3.0)
     if n.p is None:
         print("no mocap -- is the stack up?"); sys.exit(2)
@@ -319,7 +401,7 @@ def main():
         for nm, cap, vlo, vhi in STAGES[:want + 1]:
             pset(ctrl_node(a.controller), "v_cap", f"{cap}")
             print(f"\n== STAGE {nm}: v_cap {cap if cap >= 0 else 'off'} for {a.stage_hold:.0f} s (V window {vlo}-{vhi}) ==")
-            st = {"t0": time.time(), "why": ""}
+            st = {"t0": now(), "why": ""}
             def stage_tick(nm=nm, cap=cap, vlo=vlo, vhi=vhi, st=st):
                 n.send([base[0] + 2000.0, base[1], a.alt]); n.set_ctrl(a.controller)
                 d = n.telem(); n.line(nm)
@@ -328,21 +410,21 @@ def main():
                 bad = []
                 if abs(d["roll"]) > 15.0 or abs(d["pitch"]) > 20.0: bad.append(f"attitude {d['roll']:+.0f}/{d['pitch']:+.0f}")
                 if abs(d["p"][2] - z_ref) > 3.0: bad.append(f"altitude {d['p'][2]:.1f}")
-                if time.time() - st["t0"] > 10.0 and (d["V"] > vhi + 1.0 or (d["V"] < vlo - 0.5 and nm != "cruise")): bad.append(f"speed {d['V']:.1f} outside {vlo}-{vhi}")
+                if now() - st["t0"] > 10.0 and (d["V"] > vhi + 1.0 or (d["V"] < vlo - 0.5 and nm != "cruise")): bad.append(f"speed {d['V']:.1f} outside {vlo}-{vhi}")
                 if f - st["f0"] > 3: bad.append(f"solve failures +{f - st['f0']}")
                 if "stale=1" in n.casc_status: bad.append("state stale")
                 mh = re.search(r"hold=1 he=\(([-+0-9.]+),([-+0-9.]+)\)", n.casc_status)   # the cascade's position hold (hover stage)
-                if mh and time.time() - st["t0"] > 10.0 and math.hypot(float(mh.group(1)), float(mh.group(2))) > 3.0:
+                if mh and now() - st["t0"] > 10.0 and math.hypot(float(mh.group(1)), float(mh.group(2))) > 3.0:
                     bad.append(f"hover hold error {math.hypot(float(mh.group(1)), float(mh.group(2))):.1f} m")
                 if bad:
                     st["why"] = "; ".join(bad); return True
-                if nm == "cruise" and d["V"] < 13.0 and time.time() - st["t0"] > 25.0: bad.append(f"never reached cruise (V {d['V']:.1f})")
-                if nm == "cruise" and a.doublet and not st.get("dbl") and time.time() - st["t0"] > 20.0 and d["V"] > 14.0:
+                if nm == "cruise" and d["V"] < 13.0 and now() - st["t0"] > 25.0: bad.append(f"never reached cruise (V {d['V']:.1f})")
+                if nm == "cruise" and a.doublet and not st.get("dbl") and now() - st["t0"] > 20.0 and d["V"] > 14.0:
                     st["dbl"] = True
-                    n.cmd.publish(String(data=f"doublet {a.doublet}")); print(f"  >> DOUBLET {a.doublet} sent (t={time.time() - n.t0:.1f})")
+                    n.cmd.publish(String(data=f"doublet {a.doublet}")); print(f"  >> DOUBLET {a.doublet} sent (t={now() - n.t0:.1f})")
                 if bad:
                     st["why"] = "; ".join(bad); return True
-                return time.time() - st["t0"] >= a.stage_hold + (12.0 if nm == "cruise" else 0.0)
+                return now() - st["t0"] >= a.stage_hold + (12.0 if nm == "cruise" else 0.0)
             spin(n, a.stage_hold + 60.0, stage_tick, hz=2.0)
             if st["why"]:
                 print(f"  !! STAGE {nm} NO-GO: {st['why']} -- aborting through the back-transition")
@@ -363,7 +445,7 @@ def main():
         if ":" in part:
             tt, cmd = part.split(":", 1); plan.append((float(tt), cmd.strip()))
     plan.sort()
-    guided = {"t0": time.time(), "rth": False, "stopped": False}
+    guided = {"t0": now(), "rth": False, "stopped": False}
     if plan:
         print("  guidance plan: " + "; ".join(f"t+{tt:.0f}: {c}" for tt, c in plan))
         # ★ THE CRUISE WINDOW MUST OUTLAST THE PLAN. --cruise-time defaults to 70 s, and when it
@@ -379,11 +461,11 @@ def main():
     def cruise():
         n.send(tgt); n.set_ctrl(a.controller)
         d = n.telem()
-        now = time.time() - guided["t0"]
-        while plan and now >= plan[0][0]:
+        t_plan = now() - guided["t0"]
+        while plan and t_plan >= plan[0][0]:
             tt, cmd = plan.pop(0)
             n.cmd.publish(String(data=cmd))
-            print(f"  >> GUIDE t+{now:.0f}: '{cmd}'")
+            print(f"  >> GUIDE t+{t_plan:.0f}: '{cmd}'")
             if cmd.split()[0].lower() == "rth":
                 guided["rth"] = True
         if guided["rth"] and ((d["V"] < 3.0 and d["tilt"] < 15.0) or n.casc_stopped()):

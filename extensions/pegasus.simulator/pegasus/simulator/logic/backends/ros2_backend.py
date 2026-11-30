@@ -6,6 +6,7 @@
 """
 
 # Make sure the ROS2 extension is enabled
+import os
 import carb
 from isaacsim.core.utils.extensions import enable_extension
 enable_extension("isaacsim.ros2.bridge")
@@ -28,6 +29,7 @@ except ImportError:
     tf2_ros_loaded = False
 
 from pegasus.simulator.logic.backends.backend import Backend
+from pegasus.simulator.logic import sim_clock
 
 # Import the replicatore core module used for writing graphical data to ROS 2
 import omni
@@ -83,6 +85,13 @@ class ROS2Backend(Backend):
         self._pub_state = config.get("pub_state", True)
         self._sub_control = config.get("sub_control", True)
 
+        # ★ SIM_ROS_SPIN_EVERY=N (Phase 4, 2026-11-02): spin this node once every N physics steps instead of every
+        # step -- ONLY for a backend that subscribes to nothing (sub_control False: the VTOL's state publisher), where
+        # the spin services nothing but the node's parameter services and cost ~10% of a 4 ms step. Publishing is
+        # unaffected (it is immediate). A backend that takes commands always spins every step. Unset / 1 = as before.
+        self._spin_every = 1 if self._sub_control else max(1, int(os.environ.get("SIM_ROS_SPIN_EVERY", "1") or 1))
+        self._spin_n = 0
+
         # Check if the tf2_ros library is loaded and if the flag is set to True
         self._pub_tf = config.get("pub_tf", False) and tf2_ros_loaded
 
@@ -94,6 +103,15 @@ class ROS2Backend(Backend):
             pass
 
         self.node = rclpy.create_node("simulator_vehicle_" + str(vehicle_id))
+
+        # SIM_TIME=1 (logic/sim_clock.py): publish the simulated clock -- the time PX4 runs on -- every physics
+        # step, so use_sim_time nodes share it. Without it nothing is published and every stamp is the node's
+        # wall clock, as before.
+        self._clock_pub = None
+        if sim_clock.ENABLED:
+            from rosgraph_msgs.msg import Clock
+            self._clock_msg = Clock()
+            self._clock_pub = self.node.create_publisher(Clock, "/clock", 10)
 
         # Initialize the publishers and subscribers
         self.initialize_publishers(config)
@@ -172,7 +190,7 @@ class ROS2Backend(Backend):
 
         # Create the transformation from base_link FLU (ROS standard) to base_link FRD (standard in airborn and marine vehicles)
         t = TransformStamped()
-        t.header.stamp = self.node.get_clock().now().to_msg()
+        t.header.stamp = self._stamp()
         t.header.frame_id = self._namespace + '_' + 'base_link'
         t.child_frame_id = self._namespace + '_' + 'base_link_frd'
 
@@ -189,7 +207,7 @@ class ROS2Backend(Backend):
 
         # Create the transform from map, i.e inertial frame (ROS standard) to map_ned (standard in airborn or marine vehicles)
         t = TransformStamped()
-        t.header.stamp = self.node.get_clock().now().to_msg()
+        t.header.stamp = self._stamp()
         t.header.frame_id = "map"
         t.child_frame_id = "map_ned"
         
@@ -204,10 +222,25 @@ class ROS2Backend(Backend):
 
         self.tf_static_broadcaster.sendTransform(t)
 
+    def _stamp(self):
+        """The header stamp: the simulated clock under SIM_TIME=1, the node's (wall) clock otherwise."""
+        if sim_clock.ENABLED:
+            us = sim_clock.time_us()
+            t = self._clock_msg.clock.__class__()
+            t.sec, t.nanosec = us // 1000000, (us % 1000000) * 1000
+            return t
+        return self.node.get_clock().now().to_msg()
+
     def update_state(self, state):
         """
         Method that when implemented, should handle the receivel of the state of the vehicle using this callback
         """
+
+        # The simulated clock first, every physics step (this runs after the PX4 backend has advanced it), so a
+        # subscriber never holds a state stamped ahead of its clock.
+        if self._clock_pub is not None:
+            self._clock_msg.clock = self._stamp()
+            self._clock_pub.publish(self._clock_msg)
 
         # Publish the state of the vehicle only if the flag is set to True
         if not self._pub_state:
@@ -219,7 +252,7 @@ class ROS2Backend(Backend):
         accel = AccelStamped()
 
         # Update the header
-        pose.header.stamp = self.node.get_clock().now().to_msg()
+        pose.header.stamp = self._stamp()
         twist.header.stamp = pose.header.stamp
         twist_inertial.header.stamp = pose.header.stamp
         accel.header.stamp = pose.header.stamp
@@ -323,7 +356,7 @@ class ROS2Backend(Backend):
         msg = Imu()
 
         # Update the header
-        msg.header.stamp = self.node.get_clock().now().to_msg()
+        msg.header.stamp = self._stamp()
         msg.header.frame_id = self._namespace + '_' + "base_link_frd"
         
         # Update the angular velocity (NED + FRD)
@@ -345,7 +378,7 @@ class ROS2Backend(Backend):
         msg_vel = TwistStamped()
 
         # Update the headers
-        msg.header.stamp = self.node.get_clock().now().to_msg()
+        msg.header.stamp = self._stamp()
         msg.header.frame_id = "map_ned"
         msg_vel.header.stamp = msg.header.stamp
         msg_vel.header.frame_id = msg.header.frame_id
@@ -375,7 +408,7 @@ class ROS2Backend(Backend):
         msg = MagneticField()
 
         # Update the headers
-        msg.header.stamp = self.node.get_clock().now().to_msg()
+        msg.header.stamp = self._stamp()
         msg.header.frame_id = "base_link_frd"
 
         msg.magnetic_field.x = data["magnetic_field"][0]
@@ -487,7 +520,10 @@ class ROS2Backend(Backend):
         # In this case, do nothing as we are sending messages as soon as new data arrives from the sensors and state
         # and updating the reference for the thrusters as soon as receiving from ROS2 topics
         # Just poll for new ROS 2 messages in a non-blocking way
-        rclpy.spin_once(self.node, timeout_sec=0)
+        self._spin_n += 1
+        if self._spin_n >= self._spin_every:
+            self._spin_n = 0
+            rclpy.spin_once(self.node, timeout_sec=0)
 
     def start(self):
         """

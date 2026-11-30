@@ -58,6 +58,14 @@ DISABLE_GEOFENCE="${DISABLE_GEOFENCE:-1}"  # 1 = turn off PX4 geofence (GF_*) so
 CTRL_METHOD="${CTRL_METHOD:-se3}"          # se3 (geometric PID+FF); loop uses SE(3) attitude
 PEGASUS_HIL_DEBUG="${PEGASUS_HIL_DEBUG:-1}"
 VTOL_ROS2_STATE=1
+# ★ THE LOOP'S CLOCK (2026-11-02). SIM_TIME=1: every loop process runs on the simulator's clock -- Isaac
+# publishes /clock (= the time PX4 runs on, logic/sim_clock.py), the converted ROS nodes (safe controller,
+# cascades, SMC, EV bridge, estimator, mocap emulator) get use_sim_time, the recorder stamps with it. Default 0 =
+# the wall clock, byte-identical to before. Written INLINE into each pane: a pane inherits nothing.
+# SIM_THROTTLE_MS: a sim-only TEST knob (Isaac sleeps that long per physics step, for the RTF-invariance test).
+SIM_TIME="${SIM_TIME:-0}"
+SIMT=""; SIMT_BOOL=false; BAG_SIMT=""
+if [ "$SIM_TIME" = 1 ]; then SIMT="-p use_sim_time:=true"; SIMT_BOOL=true; BAG_SIMT="--use-sim-time"; fi
 # 1 = spawn the FREE-SURFACE TANK model (VTOLSlosh) instead of the baseline VTOL.
 # Default 0, so this launcher is byte-identical to before unless it is asked for.
 # Set it through scripts/start_slosh_hil.sh, which also VERIFIES that the model
@@ -217,6 +225,7 @@ echo '[0-dds] Micro XRCE-DDS Agent udp4 -p $DDS_AGENT_PORT'
 command -v MicroXRCEAgent >/dev/null 2>&1 && MicroXRCEAgent udp4 -p $DDS_AGENT_PORT || echo 'ERROR: MicroXRCEAgent not on PATH.'
 exec bash
 "
+tmux set-environment -t "$SESSION" SIM_TIME "$SIM_TIME"   # the session's clock, checked by restart_hil.sh
 # ---- 1: PX4 ----------------------------------------------------------------
 tmux new-window -t "$SESSION" -n "1-px4" "
 cd \"$PX4_DIR\" || { echo 'PX4_DIR not found'; exec bash; }
@@ -231,21 +240,25 @@ echo '[2-isaac] waiting $D_ISAAC s...'; sleep $D_ISAAC
 unset PYTHONHOME PYTHONPATH PYTHONEXE VIRTUAL_ENV VIRTUAL_ENV_PROMPT CONDA_PREFIX CONDA_DEFAULT_ENV CONDA_SHLVL
 export ROS_DOMAIN_ID=\${ROS_DOMAIN_ID:-0} RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 export LD_LIBRARY_PATH=\"\${LD_LIBRARY_PATH:-}:$BRIDGE_LIB\"
-PEGASUS_HIL_DEBUG=$PEGASUS_HIL_DEBUG PEGASUS_PROP_DEBUG=\${PEGASUS_PROP_DEBUG:-} VTOL_ROS2_STATE=$VTOL_ROS2_STATE VTOL_SLOSH=$VTOL_SLOSH VTOL_TANK=$VTOL_TANK FSC_AIRFRAME_ID=${FSC_AIRFRAME_ID:-} VTOL_TANK_KG=$TANK_KG VTOL_TANK_DX=${VTOL_TANK_DX:-0} VTOL_TANK_DZ=${VTOL_TANK_DZ:-0} VTOL_TANK_F1=\${VTOL_TANK_F1:-} VTOL_TANK_ZETA=\${VTOL_TANK_ZETA:-} VTOL_CG_DX=${VTOL_CG_DX:-0} VTOL_GPS_HZ=\${VTOL_GPS_HZ:-} VTOL_GPS_SIGMA=\${VTOL_GPS_SIGMA:-} VTOL_GPS_VSIGMA=\${VTOL_GPS_VSIGMA:-} VTOL_GPS_WALK=\${VTOL_GPS_WALK:-} VTOL_WIND=\${VTOL_WIND:-} VTOL_TURB=\${VTOL_TURB:-} VTOL_TURB_TAU=\${VTOL_TURB_TAU:-} PYTHONEXE=\"$ISAAC_BUNDLED_PY\" \"$ISAAC_PY\" \"$PEGASUS_SCRIPT\"
+PEGASUS_HIL_DEBUG=$PEGASUS_HIL_DEBUG PEGASUS_PROP_DEBUG=\${PEGASUS_PROP_DEBUG:-} VTOL_ROS2_STATE=$VTOL_ROS2_STATE SIM_TIME=$SIM_TIME SIM_THROTTLE_MS=${SIM_THROTTLE_MS:-} SIM_RENDER_HZ=${SIM_RENDER_HZ:-} SIM_REALTIME=${SIM_REALTIME:-} SIM_STEP_PROFILE=${SIM_STEP_PROFILE:-} SIM_STEP_PROFILE_DELAY=${SIM_STEP_PROFILE_DELAY:-} SIM_STEP_PROFILE_OUT=${SIM_STEP_PROFILE_OUT:-} SIM_FRAME_LOG=${SIM_FRAME_LOG:-} SIM_ROS_SPIN_EVERY=${SIM_ROS_SPIN_EVERY:-} SIM_REALTIME_CATCHUP_MS=${SIM_REALTIME_CATCHUP_MS:-} SIM_STALL_LOG=${SIM_STALL_LOG:-} PEGASUS_CHASE_CAM=${PEGASUS_CHASE_CAM:-1} VTOL_SLOSH=$VTOL_SLOSH VTOL_TANK=$VTOL_TANK FSC_AIRFRAME_ID=${FSC_AIRFRAME_ID:-} VTOL_TANK_KG=$TANK_KG VTOL_TANK_DX=${VTOL_TANK_DX:-0} VTOL_TANK_DZ=${VTOL_TANK_DZ:-0} VTOL_TANK_F1=\${VTOL_TANK_F1:-} VTOL_TANK_ZETA=\${VTOL_TANK_ZETA:-} VTOL_CG_DX=${VTOL_CG_DX:-0} VTOL_GPS_HZ=\${VTOL_GPS_HZ:-} VTOL_GPS_SIGMA=\${VTOL_GPS_SIGMA:-} VTOL_GPS_VSIGMA=\${VTOL_GPS_VSIGMA:-} VTOL_GPS_WALK=\${VTOL_GPS_WALK:-} VTOL_WIND=\${VTOL_WIND:-} VTOL_TURB=\${VTOL_TURB:-} VTOL_TURB_TAU=\${VTOL_TURB_TAU:-} PYTHONEXE=\"$ISAAC_BUNDLED_PY\" \"$ISAAC_PY\" \"$PEGASUS_SCRIPT\"
 echo '[2-isaac] exited.'; exec bash
 "
 # ---- 3: mocap emulator -----------------------------------------------------
 tmux new-window -t "$SESSION" -n "3-mocap" "
 echo '[3-mocap] waiting $D_MOCAP s...'; sleep $D_MOCAP
 $ROS_PRELUDE
-ros2 launch isaacsim_optitrack_ros2_emulator emulator_launch.py bodies:=$PX4_UXRCE_DDS_NS
+ros2 launch isaacsim_optitrack_ros2_emulator emulator_launch.py bodies:=$PX4_UXRCE_DDS_NS use_sim_time:=$SIMT_BOOL
 echo '[3-mocap] exited.'; exec bash
 "
 # ---- 4: estimator (mocap -> odom, so the GS knows the vehicle position) -----
+# Under SIM_TIME=1 the node is run directly with the launch file's own name/namespace/parameter plus
+# use_sim_time (its launch file takes no such argument, and its source tree is not under version control).
+EST_CMD="ros2 launch fsc_drone_state_estimator_ros2 indoor_estimator_launch.py uav_prefix:=$PX4_UXRCE_DDS_NS"
+[ "$SIM_TIME" = 1 ] && EST_CMD="ros2 run fsc_drone_state_estimator_ros2 indoor_state_estimator_node --ros-args -r __ns:=/$PX4_UXRCE_DDS_NS -r __node:=${PX4_UXRCE_DDS_NS}_node -p uav_prefix:=$PX4_UXRCE_DDS_NS -p use_sim_time:=true"
 tmux new-window -t "$SESSION" -n "4-estimator" "
 echo '[4-estimator] waiting $D_EST s...'; sleep $D_EST
 $ROS_PRELUDE
-ros2 launch fsc_drone_state_estimator_ros2 indoor_estimator_launch.py uav_prefix:=$PX4_UXRCE_DDS_NS
+$EST_CMD
 echo '[4-estimator] exited.'; exec bash
 "
 # ---- 4b: mocap -> PX4 external vision (EKF2 EV) so the PX4 EKF gets a correct yaw.
@@ -256,7 +269,7 @@ tmux new-window -t "$SESSION" -n "4b-ev" "
 echo '[4b-ev] waiting $D_CTRL s...'; sleep $D_CTRL
 $ROS_PRELUDE
 echo '[4b-ev] mocap -> /$PX4_UXRCE_DDS_NS/fmu/in/vehicle_visual_odometry (EKF2 EV)...'
-\"$NODE_PY\" \"$EV_NODE\" --ros-args -p px4_ns:=$PX4_UXRCE_DDS_NS
+\"$NODE_PY\" \"$EV_NODE\" --ros-args $SIMT -p px4_ns:=$PX4_UXRCE_DDS_NS
 echo '[4b-ev] exited.'; exec bash
 "
 fi
@@ -265,7 +278,7 @@ tmux new-window -t "$SESSION" -n "5-smc" "
 echo '[5-smc] waiting $D_CTRL s...'; sleep $D_CTRL
 $ROS_PRELUDE
 echo '[5-smc] outer-loop sliding-mode: $REF_TOPIC -> ${REF_TOPIC}_smc (vmax=$SMC_VMAX, lead=$SMC_LEAD)'
-\"$NODE_PY\" \"$SMC_NODE\" --ros-args -p px4_ns:=$PX4_UXRCE_DDS_NS -p vmax:=$SMC_VMAX \
+\"$NODE_PY\" \"$SMC_NODE\" --ros-args $SIMT -p px4_ns:=$PX4_UXRCE_DDS_NS -p vmax:=$SMC_VMAX \
     -p reset_dist:=$SMC_LEAD -p amax:=2.5
 echo '[5-smc] exited.'; exec bash
 "
@@ -278,7 +291,7 @@ tmux new-window -t "$SESSION" -n "6-geometric" "
 echo '[6-geometric] waiting $D_CTRL s...'; sleep $D_CTRL
 $ROS_PRELUDE
 echo '[6-geometric] SAFE hover controller (raw reference, ACTIVE at start)...'
-FSC_AIRFRAME_ID=${FSC_AIRFRAME_ID:-} VTOL_TANK_KG=$TANK_KG VTOL_TANK_DX=${VTOL_TANK_DX:-0} VTOL_TANK_DZ=${VTOL_TANK_DZ:-0} VTOL_TANK_F1=${VTOL_TANK_F1:-} VTOL_TANK_ZETA=${VTOL_TANK_ZETA:-} \"$NODE_PY\" \"$GEO_NODE\" --ros-args -p px4_ns:=$PX4_UXRCE_DDS_NS -p auto_arm:=$AUTO_ARM \
+FSC_AIRFRAME_ID=${FSC_AIRFRAME_ID:-} VTOL_TANK_KG=$TANK_KG VTOL_TANK_DX=${VTOL_TANK_DX:-0} VTOL_TANK_DZ=${VTOL_TANK_DZ:-0} VTOL_TANK_F1=${VTOL_TANK_F1:-} VTOL_TANK_ZETA=${VTOL_TANK_ZETA:-} \"$NODE_PY\" \"$GEO_NODE\" --ros-args $SIMT -p px4_ns:=$PX4_UXRCE_DDS_NS -p auto_arm:=$AUTO_ARM \
     -p controller_id:=geometric -p active_at_start:=true \
     -p v_max:=${GEO_VMAX:-4.0} -p vz_up:=${GEO_VZ_UP:-2.0} -p vz_down:=${GEO_VZ_DN:-1.0} -p state_source:=${GEO_STATE:-mocap}
 echo '[6-geometric] exited.'; exec bash
@@ -419,7 +432,7 @@ tmux new-window -t "$SESSION" -n "6h-cascade" "
 echo '[6h-cascade] waiting $D_CTRL s...'; sleep $D_CTRL
 $ROS_PRELUDE
 echo '[6h-cascade] CASCADE NMPC + geometric (STANDBY; activate: active_controller=cascade)...'
-FSC_AIRFRAME_ID=${FSC_AIRFRAME_ID:-} VTOL_TANK_KG=$TANK_KG VTOL_TANK_DX=${VTOL_TANK_DX:-0} VTOL_TANK_DZ=${VTOL_TANK_DZ:-0} VTOL_TANK_F1=${VTOL_TANK_F1:-} VTOL_TANK_ZETA=${VTOL_TANK_ZETA:-} CASC_SPIN=${CASC_SPIN:-} $AVTOL_ENV\"$NODE_PY\" \"$CASC_NODE\" --ros-args -p px4_ns:=$PX4_UXRCE_DDS_NS -p auto_arm:=$AUTO_ARM \
+FSC_AIRFRAME_ID=${FSC_AIRFRAME_ID:-} VTOL_TANK_KG=$TANK_KG VTOL_TANK_DX=${VTOL_TANK_DX:-0} VTOL_TANK_DZ=${VTOL_TANK_DZ:-0} VTOL_TANK_F1=${VTOL_TANK_F1:-} VTOL_TANK_ZETA=${VTOL_TANK_ZETA:-} CASC_SPIN=${CASC_SPIN:-} $AVTOL_ENV\"$NODE_PY\" \"$CASC_NODE\" --ros-args $SIMT -p px4_ns:=$PX4_UXRCE_DDS_NS -p auto_arm:=$AUTO_ARM \
     -p controller_id:=cascade -p active_at_start:=false \
     -p vcruise:=$(awk -v v="${CASC_VC:-16.0}" 'BEGIN{printf "%.3f", v}') -p cap_deg:=90.0 -p ttr:=${CASC_TTR:-10.0} \
     -p cruise_alt:=${CASC_ALT:-30.0} -p outer_hz:=${CASC_OUTER_HZ:-20.0} -p latency_s:=${CASC_LAT:-0.049} -p l1_on:=${CASC_L1:-true} -p state_source:=${CASC_STATE:-mocap} -p airspeed_source:=${CASC_ASPD:-none} \
@@ -439,7 +452,7 @@ tmux new-window -t "$SESSION" -n "6i-adaptive" "
 echo '[6i-adaptive] waiting $((D_CTRL + 15)) s...'; sleep $((D_CTRL + 15))
 $ROS_PRELUDE
 echo '[6i-adaptive] ADAPTIVE cascade: NMPC + geometric with STESO + slosh predictor (STANDBY; activate: active_controller=cascade_adaptive)...'
-FSC_AIRFRAME_ID=${FSC_AIRFRAME_ID:-} VTOL_TANK_KG=$TANK_KG VTOL_TANK_DX=${VTOL_TANK_DX:-0} VTOL_TANK_DZ=${VTOL_TANK_DZ:-0} VTOL_TANK_F1=${VTOL_TANK_F1:-} VTOL_TANK_ZETA=${VTOL_TANK_ZETA:-} CASC_EST=${CASC_EST:-steso} STESO_L=${STESO_L:-} STESO_LF=${STESO_LF:-} STESO_MODE=${STESO_MODE:-} STESO_EPS=${STESO_EPS:-} LESO_WO=${LESO_WO:-} LESO_WOF=${LESO_WOF:-} MDOB_K=${MDOB_K:-} MDOB_KF=${MDOB_KF:-} IMU_WC=${IMU_WC:-} IMU_DR=${IMU_DR:-} IMU_DELAY=${IMU_DELAY:-} SLOSH_PRED=${SLOSH_PRED:-} SLOSH_PRED_LAG=${SLOSH_PRED_LAG:-} SLOSH_PRED_CANCEL=${SLOSH_PRED_CANCEL:-} SLOSH_PRED_OUTER=${SLOSH_PRED_OUTER:-} SLOSH_PRED_UMAX=${SLOSH_PRED_UMAX:-} SLOSH_PRED_Q=${SLOSH_PRED_Q:-} SLOSH_PRED_RF=${SLOSH_PRED_RF:-} SLOSH_PRED_RM=${SLOSH_PRED_RM:-} SLOSH_PRED_WALL_S=${SLOSH_PRED_WALL_S:-} SLOSH_PRED_F1_SCALE=${SLOSH_PRED_F1_SCALE:-} CASC_SPIN=${CASC_SPIN:-} $AVTOL_ENV\"$NODE_PY\" \"$ADAPTIVE_NODE\" --ros-args -p px4_ns:=$PX4_UXRCE_DDS_NS -p auto_arm:=$AUTO_ARM \
+FSC_AIRFRAME_ID=${FSC_AIRFRAME_ID:-} VTOL_TANK_KG=$TANK_KG VTOL_TANK_DX=${VTOL_TANK_DX:-0} VTOL_TANK_DZ=${VTOL_TANK_DZ:-0} VTOL_TANK_F1=${VTOL_TANK_F1:-} VTOL_TANK_ZETA=${VTOL_TANK_ZETA:-} CASC_EST=${CASC_EST:-steso} STESO_L=${STESO_L:-} STESO_LF=${STESO_LF:-} STESO_MODE=${STESO_MODE:-} STESO_EPS=${STESO_EPS:-} LESO_WO=${LESO_WO:-} LESO_WOF=${LESO_WOF:-} MDOB_K=${MDOB_K:-} MDOB_KF=${MDOB_KF:-} IMU_WC=${IMU_WC:-} IMU_DR=${IMU_DR:-} IMU_DELAY=${IMU_DELAY:-} SLOSH_PRED=${SLOSH_PRED:-} SLOSH_PRED_LAG=${SLOSH_PRED_LAG:-} SLOSH_PRED_CANCEL=${SLOSH_PRED_CANCEL:-} SLOSH_PRED_OUTER=${SLOSH_PRED_OUTER:-} SLOSH_PRED_UMAX=${SLOSH_PRED_UMAX:-} SLOSH_PRED_Q=${SLOSH_PRED_Q:-} SLOSH_PRED_RF=${SLOSH_PRED_RF:-} SLOSH_PRED_RM=${SLOSH_PRED_RM:-} SLOSH_PRED_WALL_S=${SLOSH_PRED_WALL_S:-} SLOSH_PRED_F1_SCALE=${SLOSH_PRED_F1_SCALE:-} CASC_SPIN=${CASC_SPIN:-} $AVTOL_ENV\"$NODE_PY\" \"$ADAPTIVE_NODE\" --ros-args $SIMT -p px4_ns:=$PX4_UXRCE_DDS_NS -p auto_arm:=$AUTO_ARM \
     -p controller_id:=cascade_adaptive -p active_at_start:=false \
     -p vcruise:=$(awk -v v="${CASC_VC:-16.0}" 'BEGIN{printf "%.3f", v}') -p cap_deg:=90.0 -p ttr:=${CASC_TTR:-10.0} \
     -p cruise_alt:=${CASC_ALT:-30.0} -p outer_hz:=${CASC_OUTER_HZ:-20.0} -p latency_s:=${CASC_LAT:-0.049} -p l1_on:=true -p state_source:=${CASC_STATE:-mocap} -p airspeed_source:=${CASC_ASPD:-none} \
@@ -460,7 +473,7 @@ tmux new-window -t "$SESSION" -n "6j-indi" "
 echo '[6j-indi] waiting $((D_CTRL + 30)) s...'; sleep $((D_CTRL + 30))
 $ROS_PRELUDE
 echo '[6j-indi] INDI cascade: NMPC + geometric with the MEASURED non-control moment on roll/yaw (STANDBY; activate: active_controller=cascade_indi)...'
-FSC_AIRFRAME_ID=${FSC_AIRFRAME_ID:-} VTOL_TANK_KG=$TANK_KG VTOL_TANK_DX=${VTOL_TANK_DX:-0} VTOL_TANK_DZ=${VTOL_TANK_DZ:-0} VTOL_TANK_F1=${VTOL_TANK_F1:-} VTOL_TANK_ZETA=${VTOL_TANK_ZETA:-} CASC_EST=${CASC_EST:-mdob} STESO_L=${STESO_L:-} STESO_LF=${STESO_LF:-} STESO_MODE=${STESO_MODE:-} STESO_EPS=${STESO_EPS:-} LESO_WO=${LESO_WO:-} LESO_WOF=${LESO_WOF:-} MDOB_K=${MDOB_K:-} MDOB_KF=${MDOB_KF:-} IMU_WC=${IMU_WC:-} IMU_DR=${IMU_DR:-} IMU_DELAY=${IMU_DELAY:-} INDI_MODE=${INDI_MODE:-} INDI_WN=${INDI_WN:-} INDI_ZETA=${INDI_ZETA:-} INDI_K=${INDI_K:-} INDI_FADE=${INDI_FADE:-} INDI_MC=${INDI_MC:-} INDI_WDOT=${INDI_WDOT:-} INDI_FLARE_DEG=${INDI_FLARE_DEG:-} INDI_TURNCOMP=${INDI_TURNCOMP:-} INDI_AXES=${INDI_AXES:-} INDI_WF=${INDI_WF:-} INDI_WF_YAW=${INDI_WF_YAW:-} INDI_KW=${INDI_KW:-} INDI_YAW_FADE=${INDI_YAW_FADE:-} INDI_UMAX=${INDI_UMAX:-} INDI_HOLD_FADE_S=${INDI_HOLD_FADE_S:-} INDI_OFF=${INDI_OFF:-} SLOSH_PRED=${SLOSH_PRED:-} SLOSH_PRED_LAG=${SLOSH_PRED_LAG:-} SLOSH_PRED_CANCEL=${SLOSH_PRED_CANCEL:-} SLOSH_PRED_OUTER=${SLOSH_PRED_OUTER:-} SLOSH_PRED_UMAX=${SLOSH_PRED_UMAX:-} SLOSH_PRED_Q=${SLOSH_PRED_Q:-} SLOSH_PRED_RF=${SLOSH_PRED_RF:-} SLOSH_PRED_RM=${SLOSH_PRED_RM:-} SLOSH_PRED_WALL_S=${SLOSH_PRED_WALL_S:-} SLOSH_PRED_F1_SCALE=${SLOSH_PRED_F1_SCALE:-} CASC_SPIN=${CASC_SPIN:-} $AVTOL_ENV\"$NODE_PY\" \"$INDI_NODE\" --ros-args -p px4_ns:=$PX4_UXRCE_DDS_NS -p auto_arm:=$AUTO_ARM \
+FSC_AIRFRAME_ID=${FSC_AIRFRAME_ID:-} VTOL_TANK_KG=$TANK_KG VTOL_TANK_DX=${VTOL_TANK_DX:-0} VTOL_TANK_DZ=${VTOL_TANK_DZ:-0} VTOL_TANK_F1=${VTOL_TANK_F1:-} VTOL_TANK_ZETA=${VTOL_TANK_ZETA:-} CASC_EST=${CASC_EST:-mdob} STESO_L=${STESO_L:-} STESO_LF=${STESO_LF:-} STESO_MODE=${STESO_MODE:-} STESO_EPS=${STESO_EPS:-} LESO_WO=${LESO_WO:-} LESO_WOF=${LESO_WOF:-} MDOB_K=${MDOB_K:-} MDOB_KF=${MDOB_KF:-} IMU_WC=${IMU_WC:-} IMU_DR=${IMU_DR:-} IMU_DELAY=${IMU_DELAY:-} INDI_MODE=${INDI_MODE:-} INDI_WN=${INDI_WN:-} INDI_ZETA=${INDI_ZETA:-} INDI_K=${INDI_K:-} INDI_FADE=${INDI_FADE:-} INDI_MC=${INDI_MC:-} INDI_WDOT=${INDI_WDOT:-} INDI_FLARE_DEG=${INDI_FLARE_DEG:-} INDI_TURNCOMP=${INDI_TURNCOMP:-} INDI_AXES=${INDI_AXES:-} INDI_WF=${INDI_WF:-} INDI_WF_YAW=${INDI_WF_YAW:-} INDI_KW=${INDI_KW:-} INDI_YAW_FADE=${INDI_YAW_FADE:-} INDI_UMAX=${INDI_UMAX:-} INDI_HOLD_FADE_S=${INDI_HOLD_FADE_S:-} INDI_OFF=${INDI_OFF:-} SLOSH_PRED=${SLOSH_PRED:-} SLOSH_PRED_LAG=${SLOSH_PRED_LAG:-} SLOSH_PRED_CANCEL=${SLOSH_PRED_CANCEL:-} SLOSH_PRED_OUTER=${SLOSH_PRED_OUTER:-} SLOSH_PRED_UMAX=${SLOSH_PRED_UMAX:-} SLOSH_PRED_Q=${SLOSH_PRED_Q:-} SLOSH_PRED_RF=${SLOSH_PRED_RF:-} SLOSH_PRED_RM=${SLOSH_PRED_RM:-} SLOSH_PRED_WALL_S=${SLOSH_PRED_WALL_S:-} SLOSH_PRED_F1_SCALE=${SLOSH_PRED_F1_SCALE:-} CASC_SPIN=${CASC_SPIN:-} $AVTOL_ENV\"$NODE_PY\" \"$INDI_NODE\" --ros-args $SIMT -p px4_ns:=$PX4_UXRCE_DDS_NS -p auto_arm:=$AUTO_ARM \
     -p controller_id:=cascade_indi -p active_at_start:=false \
     -p vcruise:=$(awk -v v="${CASC_VC:-16.0}" 'BEGIN{printf "%.3f", v}') -p cap_deg:=90.0 -p ttr:=${CASC_TTR:-10.0} \
     -p cruise_alt:=${CASC_ALT:-30.0} -p outer_hz:=${CASC_OUTER_HZ:-20.0} -p latency_s:=${CASC_LAT:-0.049} -p l1_on:=true -p state_source:=${CASC_STATE:-mocap} -p airspeed_source:=${CASC_ASPD:-none} \
@@ -480,7 +493,7 @@ tmux new-window -t "$SESSION" -n "6k-aindi" "
 echo '[6k-aindi] waiting $((D_CTRL + 45)) s...'; sleep $((D_CTRL + 45))
 $ROS_PRELUDE
 echo '[6k-aindi] ADAPTIVE MPC + INDI: the INDI cascade with the outer force model adapted (STANDBY; activate: active_controller=cascade_aindi)...'
-FSC_AIRFRAME_ID=${FSC_AIRFRAME_ID:-} VTOL_TANK_KG=$TANK_KG VTOL_TANK_DX=${VTOL_TANK_DX:-0} VTOL_TANK_DZ=${VTOL_TANK_DZ:-0} VTOL_TANK_F1=${VTOL_TANK_F1:-} VTOL_TANK_ZETA=${VTOL_TANK_ZETA:-} CASC_EST=${CASC_EST:-mdob} STESO_L=${STESO_L:-} STESO_LF=${STESO_LF:-} STESO_MODE=${STESO_MODE:-} STESO_EPS=${STESO_EPS:-} LESO_WO=${LESO_WO:-} LESO_WOF=${LESO_WOF:-} MDOB_K=${MDOB_K:-} MDOB_KF=${MDOB_KF:-} IMU_WC=${IMU_WC:-} IMU_DR=${IMU_DR:-} IMU_DELAY=${IMU_DELAY:-} INDI_MODE=${AINDI_MODE:-full} CASC_FADAPT=1 CASC_FADAPT_TAU=${CASC_FADAPT_TAU:-} CASC_FADAPT_AMAX=${CASC_FADAPT_AMAX:-} INDI_WN=${INDI_WN:-} INDI_ZETA=${INDI_ZETA:-} INDI_K=${INDI_K:-} INDI_FADE=${INDI_FADE:-} INDI_MC=${INDI_MC:-} INDI_WDOT=${INDI_WDOT:-} INDI_FLARE_DEG=${INDI_FLARE_DEG:-} INDI_TURNCOMP=${INDI_TURNCOMP:-} INDI_AXES=${INDI_AXES:-} INDI_WF=${INDI_WF:-} INDI_WF_YAW=${INDI_WF_YAW:-} INDI_KW=${INDI_KW:-} INDI_YAW_FADE=${INDI_YAW_FADE:-} INDI_UMAX=${INDI_UMAX:-} INDI_HOLD_FADE_S=${INDI_HOLD_FADE_S:-} INDI_OFF=${INDI_OFF:-} SLOSH_PRED=${SLOSH_PRED:-} SLOSH_PRED_LAG=${SLOSH_PRED_LAG:-} SLOSH_PRED_CANCEL=${SLOSH_PRED_CANCEL:-} SLOSH_PRED_OUTER=${SLOSH_PRED_OUTER:-} SLOSH_PRED_UMAX=${SLOSH_PRED_UMAX:-} SLOSH_PRED_Q=${SLOSH_PRED_Q:-} SLOSH_PRED_RF=${SLOSH_PRED_RF:-} SLOSH_PRED_RM=${SLOSH_PRED_RM:-} SLOSH_PRED_WALL_S=${SLOSH_PRED_WALL_S:-} SLOSH_PRED_F1_SCALE=${SLOSH_PRED_F1_SCALE:-} CASC_SPIN=${CASC_SPIN:-} $AVTOL_ENV\"$NODE_PY\" \"$AINDI_NODE\" --ros-args -p px4_ns:=$PX4_UXRCE_DDS_NS -p auto_arm:=$AUTO_ARM \
+FSC_AIRFRAME_ID=${FSC_AIRFRAME_ID:-} VTOL_TANK_KG=$TANK_KG VTOL_TANK_DX=${VTOL_TANK_DX:-0} VTOL_TANK_DZ=${VTOL_TANK_DZ:-0} VTOL_TANK_F1=${VTOL_TANK_F1:-} VTOL_TANK_ZETA=${VTOL_TANK_ZETA:-} CASC_EST=${CASC_EST:-mdob} STESO_L=${STESO_L:-} STESO_LF=${STESO_LF:-} STESO_MODE=${STESO_MODE:-} STESO_EPS=${STESO_EPS:-} LESO_WO=${LESO_WO:-} LESO_WOF=${LESO_WOF:-} MDOB_K=${MDOB_K:-} MDOB_KF=${MDOB_KF:-} IMU_WC=${IMU_WC:-} IMU_DR=${IMU_DR:-} IMU_DELAY=${IMU_DELAY:-} INDI_MODE=${AINDI_MODE:-full} CASC_FADAPT=1 CASC_FADAPT_TAU=${CASC_FADAPT_TAU:-} CASC_FADAPT_AMAX=${CASC_FADAPT_AMAX:-} INDI_WN=${INDI_WN:-} INDI_ZETA=${INDI_ZETA:-} INDI_K=${INDI_K:-} INDI_FADE=${INDI_FADE:-} INDI_MC=${INDI_MC:-} INDI_WDOT=${INDI_WDOT:-} INDI_FLARE_DEG=${INDI_FLARE_DEG:-} INDI_TURNCOMP=${INDI_TURNCOMP:-} INDI_AXES=${INDI_AXES:-} INDI_WF=${INDI_WF:-} INDI_WF_YAW=${INDI_WF_YAW:-} INDI_KW=${INDI_KW:-} INDI_YAW_FADE=${INDI_YAW_FADE:-} INDI_UMAX=${INDI_UMAX:-} INDI_HOLD_FADE_S=${INDI_HOLD_FADE_S:-} INDI_OFF=${INDI_OFF:-} SLOSH_PRED=${SLOSH_PRED:-} SLOSH_PRED_LAG=${SLOSH_PRED_LAG:-} SLOSH_PRED_CANCEL=${SLOSH_PRED_CANCEL:-} SLOSH_PRED_OUTER=${SLOSH_PRED_OUTER:-} SLOSH_PRED_UMAX=${SLOSH_PRED_UMAX:-} SLOSH_PRED_Q=${SLOSH_PRED_Q:-} SLOSH_PRED_RF=${SLOSH_PRED_RF:-} SLOSH_PRED_RM=${SLOSH_PRED_RM:-} SLOSH_PRED_WALL_S=${SLOSH_PRED_WALL_S:-} SLOSH_PRED_F1_SCALE=${SLOSH_PRED_F1_SCALE:-} CASC_SPIN=${CASC_SPIN:-} $AVTOL_ENV\"$NODE_PY\" \"$AINDI_NODE\" --ros-args $SIMT -p px4_ns:=$PX4_UXRCE_DDS_NS -p auto_arm:=$AUTO_ARM \
     -p controller_id:=cascade_aindi -p active_at_start:=false \
     -p vcruise:=$(awk -v v="${CASC_VC:-16.0}" 'BEGIN{printf "%.3f", v}') -p cap_deg:=90.0 -p ttr:=${CASC_TTR:-10.0} \
     -p cruise_alt:=${CASC_ALT:-30.0} -p outer_hz:=${CASC_OUTER_HZ:-20.0} -p latency_s:=${CASC_LAT:-0.049} -p l1_on:=true -p state_source:=${CASC_STATE:-mocap} -p airspeed_source:=${CASC_ASPD:-none} \
@@ -562,7 +575,7 @@ export PATH=\"/usr/bin:\$PATH\"
 $ROS_PRELUDE
 cd \"$GS_DIR\" || { echo 'GS_DIR not found: $GS_DIR'; exec bash; }
 echo '[9-groundstn] GS: Trajectory tab -> A/B inner-loop switch + Fly+Land mission (VTOL_TANK_KG=${VTOL_TANK_KG:-0.502})...'
-FSC_AIRFRAME_ID=${FSC_AIRFRAME_ID:-} VTOL_TANK_KG=${VTOL_TANK_KG:-0.502} /usr/bin/python3 src/single_drone_ground_control.py
+GS_SIM_TIME=$SIM_TIME FSC_AIRFRAME_ID=${FSC_AIRFRAME_ID:-} VTOL_TANK_KG=${VTOL_TANK_KG:-0.502} /usr/bin/python3 src/single_drone_ground_control.py
 echo '[9-groundstn] exited.'; exec bash
 "
 
@@ -576,6 +589,23 @@ echo '[9-groundstn] exited.'; exec bash
 #   BAG      this run's name      (default vtol_<date>_<time>)
 #   BAG_ALL  0 = flight-critical topics only instead of everything
 # STOP IT WITH Ctrl-C, NEVER kill -9: a SIGKILLed bag has no metadata.yaml and is UNREADABLE.
+# BAG_BEST_EFFORT=1 (2026-11-02): the recorder subscribes BEST-EFFORT to the loop's high-rate topics (/clock, the
+# mocap, Isaac's state). `ros2 bag record` otherwise matches each publisher's RELIABLE QoS, and a reliable writer can
+# block in publish() waiting on a reader: Isaac's /clock publish and the mocap emulator were found stalling ~336 ms on
+# FastDDS's 3 s heartbeat grid, and a mocap gap that long trips the cascade's stale-state interlock. Under load the
+# bag may then drop a sample; it can no longer hold up the loop. Unset = the recorder as before.
+BAG_QOS=""
+if [ "${BAG_BEST_EFFORT:-0}" = 1 ]; then
+  _QNS=$PX4_UXRCE_DDS_NS
+  BAG_QOS_FILE="${BAG_DIR:-$HOME/flight_bags}/bag_qos_best_effort_${_QNS}.yaml"
+  mkdir -p "${BAG_DIR:-$HOME/flight_bags}"
+  : > "$BAG_QOS_FILE"
+  for t in /clock /$_QNS/mocap /$_QNS/state/pose /$_QNS/state/twist /$_QNS/state/twist_inertial /$_QNS/state/accel; do
+    printf '%s:\n  history: keep_last\n  depth: 100\n  reliability: best_effort\n  durability: volatile\n' "$t" >> "$BAG_QOS_FILE"
+  done
+  BAG_QOS="--qos-profile-overrides-path $BAG_QOS_FILE"
+  echo "[start] the recorder reads /clock, mocap and state BEST-EFFORT ($BAG_QOS_FILE)"
+fi
 tmux new-window -t "$SESSION" -n "10-bag" "
 echo '[10-bag] waiting $D_GS s...'; sleep $D_GS
 $ROS_PRELUDE
@@ -584,9 +614,9 @@ BAGNAME=\"${BAG:-vtol_\$(date +%Y%m%d_%H%M%S)}\"
 echo \"[10-bag] recording -> ${BAG_DIR:-/tmp/bags}/\$BAGNAME\"
 echo '[10-bag] Ctrl-C stops it cleanly; a kill -9 leaves an UNREADABLE bag.'
 if [ \"${BAG_ALL:-1}\" = 1 ]; then
-  ros2 bag record -a -o \"\$BAGNAME\"
+  ros2 bag record -a $BAG_SIMT $BAG_QOS -o \"\$BAGNAME\"
 else
-  ros2 bag record -o \"\$BAGNAME\" \\
+  ros2 bag record $BAG_SIMT $BAG_QOS -o \"\$BAGNAME\" \\
     /uav_0/mocap /uav_0/fmu/in/actuator_motors /uav_0/fmu/in/actuator_servos \\
     /uav_0/ground_station/active_controller \\
     /uav_0/fsc_autopilot_ros2/position_controller/reference \\

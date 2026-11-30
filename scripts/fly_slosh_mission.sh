@@ -55,6 +55,44 @@ say "model in the sim: $MODEL"
 READY_TS=$(tail -1 "$HOME/flight_bags/LAUNCH_LOG.txt" 2>/dev/null | cut -c1-19)
 READY_EPOCH=$(date -d "$READY_TS" +%s 2>/dev/null || echo 0)
 stack_id(){ tmux display-message -p -t "$SESSION" '#{session_created}' 2>/dev/null; }
+# ★ THE LOOP'S CLOCK (2026-11-02): the certified stack's own (the READY line's simtime=; none = the wall clock).
+# The driver and every dwell below are timed on it; a launch asking for the other clock is not this stack.
+STACK_ST=$(tail -1 "$HOME/flight_bags/LAUNCH_LOG.txt" 2>/dev/null | grep -o 'simtime=[01]' | cut -d= -f2)
+STACK_ST=${STACK_ST:-0}
+if [ -n "${SIM_TIME:-}" ] && [ "$SIM_TIME" != "$STACK_ST" ]; then
+  echo "[fly_slosh] !! SIM_TIME=$SIM_TIME asked, but the stack that passed READY runs on simtime=$STACK_ST -- not flying it."; exit 2
+fi
+SIMT_ARG=""; DRIVER_CAP_S=900
+[ "$STACK_ST" = 1 ] && { SIMT_ARG="--sim-time"; DRIVER_CAP_S=${DRIVER_CAP_S_SIM:-5400}; }   # the cap is a wall backstop: at RTF 0.4 a 600 s mission takes 1500 s
+clock_s(){ timeout 10 ros2 topic echo --once /clock 2>/dev/null | awk '/sec:/{if(!s){s=$2}else{n=$2}} END{printf "%.3f", s + n * 1e-9}'; }
+# ★ simtime=1: ONE long-lived reader (scripts/loop_watch.py) answers the clock and mocap questions below instead of a
+# `ros2 topic echo --once` per question. Each CLI call is a new DDS participant, and participants coming and going
+# while the loop flies were found to block the stack's writers for ~0.33-2 s (Isaac's /clock and state publishers,
+# the mocap emulator; 2026-11-02): a 0.35 s mocap gap trips the cascade's stale-state interlock (rotors up), which
+# crashed a flight in the transition corridor. simtime=0 keeps the CLI reads exactly as before.
+WATCH_FILE=""; WPID=""
+if [ "$STACK_ST" = 1 ]; then
+  WATCH_FILE="$HOME/flight_bags/slosh/.loop_watch_$$"
+  rm -f "$WATCH_FILE"
+  /usr/bin/python3 "$ROOT/scripts/loop_watch.py" "$WATCH_FILE" uav_0 >/dev/null 2>&1 &
+  WPID=$!
+  trap 'kill "$WPID" 2>/dev/null; rm -f "$WATCH_FILE" "$WATCH_FILE.tmp"' EXIT
+  for _ in $(seq 1 30); do [ -s "$WATCH_FILE" ] && break; sleep 1; done
+  watch_ok(){ kill -0 "$WPID" 2>/dev/null && [ -s "$WATCH_FILE" ]; }
+  clock_s(){ if watch_ok; then awk '$1 != "nan" {printf "%.3f", $1}' "$WATCH_FILE"; else
+             timeout 10 ros2 topic echo --once /clock 2>/dev/null | awk '/sec:/{if(!s){s=$2}else{n=$2}} END{printf "%.3f", s + n * 1e-9}'; fi; }
+  say "clock and mocap read by one long-lived watcher ($(watch_ok && echo up || echo 'NOT up -- falling back to the CLI'))"
+fi
+# a dwell on the loop's clock: a plain sleep, or (simtime=1) until /clock has advanced that far
+dwell(){
+  if [ "$STACK_ST" != 1 ]; then sleep "$1"; return; fi
+  local t0 t; t0=$(clock_s)
+  [ -n "$t0" ] || { sleep "$1"; return; }
+  while :; do
+    sleep 1; t=$(clock_s)
+    awk -v a="$t0" -v b="${t:-0}" -v d="$1" 'BEGIN{exit (b - a >= d) ? 0 : 1}' && return
+  done
+}
 STACK_ID=$(stack_id)
 if [ -z "$STACK_ID" ] || [ "$READY_EPOCH" -eq 0 ] || [ "$STACK_ID" -gt "$READY_EPOCH" ]; then
   echo "[fly_slosh] !! NOT THE STACK THAT PASSED READY: session ${STACK_ID:+created $(date -d @$STACK_ID +%T)}${STACK_ID:-does not exist},"
@@ -103,8 +141,8 @@ for _ in $(seq 1 20); do
   sleep 5
 done
 say "resetting the EKF"
-tmux send-keys -t "$SESSION:1-px4" "ekf2 stop" Enter 2>/dev/null; sleep 3
-tmux send-keys -t "$SESSION:1-px4" "ekf2 start" Enter 2>/dev/null; sleep 25
+tmux send-keys -t "$SESSION:1-px4" "ekf2 stop" Enter 2>/dev/null; dwell 3
+tmux send-keys -t "$SESSION:1-px4" "ekf2 start" Enter 2>/dev/null; dwell 25   # EKF2 converges on PX4's (simulated) clock
 same_stack || { echo "[fly_slosh] !! the stack was replaced during the EKF settle -- not flying it."; exit 2; }
 
 # --- 2. envelope + arming ---------------------------------------------------
@@ -166,7 +204,7 @@ say "active_controller has no other publisher -- the driver will be the only voi
 
 # --- 3. fly -----------------------------------------------------------------
 say "flying: $CTRL, alt $ALT, dist $DIST, cruise ${CRUISE_T}s, back-transition + land at ($LAND_X, $LAND_Y)${GUIDE:+; guide: $GUIDE}${STAGE:+; STAGED up to $STAGE}"
-timeout 900 "$NODE_PY" "$ROOT/scripts/fly_transition.py" \
+timeout "$DRIVER_CAP_S" "$NODE_PY" "$ROOT/scripts/fly_transition.py" $SIMT_ARG \
     --alt "$ALT" --dist "$DIST" --controller "$CTRL" --climb-time "$CLIMB_T" \
     --cruise-time "$CRUISE_T" --back-transition --land --land-x "$LAND_X" --land-y "$LAND_Y" \
     ${GUIDE:+--guide "$GUIDE"} ${STAGE:+--stage "$STAGE"} ${STAGE_HOLD:+--stage-hold "$STAGE_HOLD"} ${DOUBLET:+--doublet "$DOUBLET"} \
@@ -190,7 +228,11 @@ while kill -0 "$FPID" 2>/dev/null; do
   if ! pgrep -x px4 >/dev/null 2>&1 || ! pgrep -f "03_vtol_px4_hil" >/dev/null 2>&1; then
     say "!! PX4 or Isaac is GONE mid-flight"; STACK_DEAD=1; break
   fi
-  CUR=$(timeout 8 ros2 topic echo /uav_0/mocap --once 2>/dev/null | grep -A3 "position:" | tr -d ' \n')
+  if [ -n "$WATCH_FILE" ] && watch_ok; then
+    CUR=$(awk '$2 != "nan" {print $2, $3, $4}' "$WATCH_FILE")
+  else
+    CUR=$(timeout 8 ros2 topic echo /uav_0/mocap --once 2>/dev/null | grep -A3 "position:" | tr -d ' \n')
+  fi
   if [ -n "$CUR" ] && [ "$CUR" = "$PREV" ]; then SAME=$((SAME+1)); else SAME=0; fi
   PREV="$CUR"
   if [ "$SAME" -ge 3 ]; then say "!! SIMULATOR FROZEN (mocap unchanged for 30 s)"; STACK_DEAD=1; break; fi
@@ -240,5 +282,5 @@ echo
 RES=${RES:-$BAG_DIR/results.tsv}
 [ -f "$RES" ] || printf 'trial\tparams\tverdict\twb_s\tpeakV\tmaxtilt\tmaxroll\tmaxyaw\tzmin\tzmax\tfails\tland_err\tbag\n' > "$RES"
 printf 'trial\tparams\tverdict\twb_s\tpeakV\tmaxtilt\tmaxroll\tmaxyaw\tzmin\tzmax\tfails\tland_err\tbag\n'
-/usr/bin/python3 "$ROOT/scripts/night_metrics.py" "${BAG%/}" "$NAME" "model=$MODEL water=${VTOL_TANK_KG:-0.502}kg${VTOL_TANK_R:+ R=${VTOL_TANK_R}m}${VTOL_TANK_DX:+ dx=${VTOL_TANK_DX}m}${GUIDE:+ guided}${CASC_NODE_PY:+ node=$(basename "$CASC_NODE_PY" .py)} ctrl=$CTRL${CASC_EST:+ est=$CASC_EST}${ADAPTIVE_NODE_PY:+ anode=$(basename "$ADAPTIVE_NODE_PY" .py)}$(case "$CTRL" in cascade_indi|cascade_aindi) echo " inode=$(basename "${INDI_NODE_PY:-nmpc_cascade_indi_node.py}" .py)";; esac)${CASC_STATE:+ state=$CASC_STATE}${EKF_SOURCE:+ ekf=$EKF_SOURCE}${VTOL_GPS_HZ:+ gps_hz=$VTOL_GPS_HZ}${CASC_ASPD:+ aspd=$CASC_ASPD}${VTOL_WIND:+ wind=$VTOL_WIND}${VTOL_TURB:+ turb=$VTOL_TURB}${STAGE:+ stage=$STAGE}${AF:+ af=$AF}" "${LERR:-}" | tee -a "$RES"
+/usr/bin/python3 "$ROOT/scripts/night_metrics.py" "${BAG%/}" "$NAME" "model=$MODEL water=${VTOL_TANK_KG:-0.502}kg${VTOL_TANK_R:+ R=${VTOL_TANK_R}m}${VTOL_TANK_DX:+ dx=${VTOL_TANK_DX}m}${GUIDE:+ guided}${CASC_NODE_PY:+ node=$(basename "$CASC_NODE_PY" .py)} ctrl=$CTRL${CASC_EST:+ est=$CASC_EST}${ADAPTIVE_NODE_PY:+ anode=$(basename "$ADAPTIVE_NODE_PY" .py)}$(case "$CTRL" in cascade_indi|cascade_aindi) echo " inode=$(basename "${INDI_NODE_PY:-nmpc_cascade_indi_node.py}" .py)";; esac)${CASC_STATE:+ state=$CASC_STATE}${EKF_SOURCE:+ ekf=$EKF_SOURCE}${VTOL_GPS_HZ:+ gps_hz=$VTOL_GPS_HZ}${CASC_ASPD:+ aspd=$CASC_ASPD}${VTOL_WIND:+ wind=$VTOL_WIND}${VTOL_TURB:+ turb=$VTOL_TURB}${STAGE:+ stage=$STAGE}${AF:+ af=$AF}$([ "$STACK_ST" = 1 ] && echo " simtime=1${SIM_THROTTLE_MS:+ throttle_ms=$SIM_THROTTLE_MS}${SIM_RENDER_HZ:+ render_hz=$SIM_RENDER_HZ}${SIM_REALTIME:+ realtime=$SIM_REALTIME}${SIM_ROS_SPIN_EVERY:+ ros_spin_every=$SIM_ROS_SPIN_EVERY}${PEGASUS_CHASE_CAM:+ chase_cam=$PEGASUS_CHASE_CAM}${BAG_BEST_EFFORT:+ bag_best_effort=$BAG_BEST_EFFORT}")" "${LERR:-}" | tee -a "$RES"
 say "results -> $RES"

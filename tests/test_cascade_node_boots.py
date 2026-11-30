@@ -61,6 +61,18 @@ NODES = {"base": ("nmpc_cascade_node.py", "cascade"), "tank": ("nmpc_cascade_tan
          # ramp-up creep past it at +0.1 m/s^2: a "hover" stage that walked to 3.1 m/s)
          "vcap": ("nmpc_cascade_node.py", "cascade", "-p v_cap:=0.0 -p settle_s:=1.0")}
 NS = "uav_0"
+# SIM_TIME=1 (the loop's clock, 2026-11-02): every node boots with use_sim_time on a /clock this test publishes at
+# RTF 0.4 (4 ms of simulated time per 10 ms of wall, as under load), and must say so in its banner (clock=sim).
+SIM = os.environ.get("SIM_TIME", "") == "1"
+CLOCK_PUB = r"""
+import time, rclpy
+from rosgraph_msgs.msg import Clock
+rclpy.init(); n = rclpy.create_node("boot_test_clock")
+p = n.create_publisher(Clock, "/clock", 10); m = Clock(); us = 1000000
+while rclpy.ok():
+    us += 4000; m.clock.sec, m.clock.nanosec = us // 1000000, (us % 1000000) * 1000
+    p.publish(m); time.sleep(0.010)
+"""
 
 
 def stack_is_live():
@@ -73,13 +85,26 @@ def stack_is_live():
 
 
 def run(node, wait_s=60.0):
+    if not SIM:
+        return _run(node, wait_s)
+    clk = subprocess.Popen(["bash", "-c", f"source {ROOT}/scripts/rosenv.sh 2>/dev/null; exec {PY} -c '{CLOCK_PUB}'"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        ok, msg = _run(node, wait_s)
+    finally:
+        os.killpg(clk.pid, 15); clk.wait(10)
+    return ok, msg + (" [use_sim_time on /clock at RTF 0.4]" if ok else "")
+
+
+def _run(node, wait_s=60.0):
     fname, cid = NODES[node][:2]; extra = NODES[node][2] if len(NODES[node]) > 2 else ""
     envp = NODES[node][3] if len(NODES[node]) > 3 else ""
     path = os.path.join(PKG, fname)
     log = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"casc_boot_{node}.log")
     cmd = (f"source {ROOT}/scripts/rosenv.sh 2>/dev/null; {envp} exec {PY} {path} --ros-args "
            f"-p px4_ns:={NS} -p auto_arm:=false -p controller_id:={cid} -p active_at_start:=false "
-           f"-p vcruise:=16.0 -p ttr:=10.0 -p cruise_alt:=30.0 -p latency_s:=0.049 -p l1_on:=true {extra}")
+           f"-p vcruise:=16.0 -p ttr:=10.0 -p cruise_alt:=30.0 -p latency_s:=0.049 -p l1_on:=true {extra}"
+           + (" -p use_sim_time:=true" if SIM else ""))
     with open(log, "w") as lf:
         proc = subprocess.Popen(["bash", "-c", cmd], stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
         t0 = time.time(); ready = False
@@ -269,6 +294,8 @@ n.destroy_node(); rclpy.shutdown()
                 return False, f"{node}: Adaptive MPC + INDI must run the INDI law in FULL mode"
             if "OUTER FORCE ADAPTATION on" not in txt:
                 return False, f"{node}: no 'OUTER FORCE ADAPTATION on' -- CASC_FADAPT did not reach the outer (it would fly as NMPC + INDI)"
+        if SIM and "clock=sim" not in txt:
+            return False, f"{node}: booted with use_sim_time but its banner does not say clock=sim"
         if node == "imu":
             if "[cascade+imu] accelerometer: /" + NS + "/fmu/out/sensor_combined" not in txt:
                 return False, f"{node}: the sensor_combined subscription was never attached (no '[cascade+imu] accelerometer:' line)"
