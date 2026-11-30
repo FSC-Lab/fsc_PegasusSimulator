@@ -72,7 +72,7 @@ export PX4_PARAM_UXRCE_DDS_VA_HZ="${SLUNG_SIM_PX4_VA_HZ:-400}"
 # The plant knobs are read from the environment by the app; a pane inherits the tmux SERVER's
 # environment, so push them there as well (start_x650_direct_actuator_sitl.sh's pattern).
 for v in SLUNG_SIM_L0 SLUNG_SIM_ATTACHED SLUNG_SIM_DRONE_MASS SLUNG_SIM_PAYLOAD_MASS \
-         SLUNG_SIM_DRUM_RADIUS SLUNG_SIM_ROD_LEN ROS_DOMAIN_ID ROS_LOCALHOST_ONLY PX4_PARAM_UXRCE_DDS_DOM_ID \
+         SLUNG_SIM_DRUM_RADIUS SLUNG_SIM_ROD_LEN SLUNG_SIM_INERTIA SLUNG_SIM_ROTOR_LAMBDA ROS_DOMAIN_ID ROS_LOCALHOST_ONLY PX4_PARAM_UXRCE_DDS_DOM_ID \
          PX4_PARAM_UXRCE_DDS_SC_HZ PX4_PARAM_UXRCE_DDS_VA_HZ; do
   if [[ -n "${!v:-}" ]]; then
     tmux setenv -g "$v" "${!v}" 2>/dev/null || true
@@ -85,4 +85,10 @@ tmux setenv -g PEGASUS_PX4_LOCKSTEP 0 2>/dev/null || true
 echo "X650 slung-load SITL: lockstep OFF, real-time pacer ${PEGASUS_REALTIME}, headless ${PEGASUS_HEADLESS},"
 echo "  ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0} ROS_LOCALHOST_ONLY=${ROS_LOCALHOST_ONLY:-0}"
 "$PARAM_SCRIPT" "$SESSION" "0.0" "$PARAM_DELAY" &
+# X650 attitude/rate gains + rotor geometry (2026-11-23 calibration; replaces the base launcher's sim-only
+# MC_*RATE_K 0.3 workaround). SLUNG_SIM_PX4_PARAMS=none keeps the old profile.
+PX4_PARAMS_FILE="${SLUNG_SIM_PX4_PARAMS:-$SCRIPT_DIR/config/x650_slung_px4_params.txt}"
+if [[ "$PX4_PARAMS_FILE" != none ]]; then
+  "$SCRIPT_DIR/apply_px4_param_file.sh" "$SESSION" "0.0" "$((PARAM_DELAY + 4))" "$PX4_PARAMS_FILE" &
+fi
 exec "$BASE_LAUNCHER" --in-terminal "$CFG_NAME"

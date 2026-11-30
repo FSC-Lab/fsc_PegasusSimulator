@@ -1,0 +1,33 @@
+# PX4 parameters applied to the X650 slung-load SITL after boot (overrides start_single_drone_x650.sh's
+# sim-only MC_*RATE_K 0.3 / MC_ROLL_P 3.25 workaround). Format: NAME VALUE per line, '#' comments.
+# 2026-11-23 calibration: stock PX4 (4001 generic quad X) attitude/rate gains + the X650's square rotor
+# geometry (the SITL airframe is iris 10016, whose CA geometry is iris-shaped). With the measured
+# inertia and rotor lambda 20 (the app defaults) the sim q_d -> q step response matches the real X650's
+# (11-16 bags: t50 ~95 ms, t90 ~180-250 ms, overshoot 0-10 %).
+# CONFIRMED 2026-11-23 against the slung X650's own Pixhawk 6X export (fsc/indoor-direct-v1.16.0, SYS_AUTOSTART 4001,
+# all 1141 params in ~/bags/x650_px4/params_all.txt on the home machine): the gains below are its values, and its
+# CA geometry is the normalized square +-1 (same allocation as +-0.23); IMU_GYRO_CUTOFF 40 / IMU_DGYRO_CUTOFF 30
+# and CA_ROTOR*_KM 0.05 equal the SITL defaults.
+MC_ROLLRATE_K 1.0
+MC_PITCHRATE_K 1.0
+MC_YAWRATE_K 1.0
+MC_ROLL_P 6.5
+MC_PITCH_P 6.5
+MC_YAW_P 2.8
+MC_ROLLRATE_P 0.15
+MC_ROLLRATE_I 0.2
+MC_ROLLRATE_D 0.003
+MC_PITCHRATE_P 0.15
+MC_PITCHRATE_I 0.2
+MC_PITCHRATE_D 0.003
+MC_YAWRATE_P 0.2
+MC_YAWRATE_I 0.1
+MC_YAWRATE_D 0.0
+CA_ROTOR0_PX 1.0
+CA_ROTOR0_PY 1.0
+CA_ROTOR1_PX -1.0
+CA_ROTOR1_PY -1.0
+CA_ROTOR2_PX 1.0
+CA_ROTOR2_PY -1.0
+CA_ROTOR3_PX -1.0
+CA_ROTOR3_PY 1.0

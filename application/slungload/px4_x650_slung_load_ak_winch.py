@@ -40,7 +40,8 @@ plus the stock /uav_0/state/* from the spawn helper's ROS2Backend.
 Environment: PEGASUS_HEADLESS, PEGASUS_PX4_LOCKSTEP (0 for the wall-clock DDS stack),
 PEGASUS_REALTIME (1: hold sim time to the wall clock), PEGASUS_RENDER_EVERY, SLUNG_SIM_L0
 (initial cable length, payload lying beside the drone, default 0.35 m), SLUNG_SIM_ATTACHED,
-SLUNG_SIM_DRONE_MASS, SLUNG_SIM_PAYLOAD_MASS, SLUNG_SIM_DRUM_RADIUS, SLUNG_SIM_ROD_LEN.
+SLUNG_SIM_DRONE_MASS, SLUNG_SIM_PAYLOAD_MASS, SLUNG_SIM_DRUM_RADIUS, SLUNG_SIM_ROD_LEN,
+SLUNG_SIM_INERTIA ("jx,jy,jz"), SLUNG_SIM_ROTOR_LAMBDA.
 """
 import os
 import threading
@@ -89,6 +90,14 @@ ROD_LEN = float(ENV("SLUNG_SIM_ROD_LEN", "0.1"))
 L0 = float(ENV("SLUNG_SIM_L0", "0.35"))
 L_MAX = 2.0
 ATTACHED0 = ENV("SLUNG_SIM_ATTACHED", "0") == "1"
+# plant calibration (2026-11-23, sim-vs-real attitude loop, fsc_autopilot_ros2 x650 11-16 bags):
+#   body inertia "jx,jy,jz" [kg m^2]: default the MEASURED X650 inertia (the CAD X650_BODY_INERTIA is ~1.5x low);
+#   SLUNG_SIM_INERTIA=cad restores the CAD value.
+#   rotor spin-up lambda [1/s]: default 20 (tau 50 ms). With stock PX4 gains this matches the real q_d -> q step
+#   response; the bench 10.51 (tau 95 ms) is underdamped on stock gains (30-40 % overshoot). 0 = bench value.
+_IN = ENV("SLUNG_SIM_INERTIA", "0.08666,0.09612,0.09751")
+INERTIA = None if _IN == "cad" else tuple(float(v) for v in _IN.split(","))
+ROTOR_LAMBDA = float(ENV("SLUNG_SIM_ROTOR_LAMBDA", "20"))
 WINCH_MASS = M_DRONE - x650_params.MASS - ROD_MASS
 SPAWN_ROOT = np.array([0.0, 0.0, 0.07])
 BRICK = 0.08
@@ -254,10 +263,15 @@ class SlungSim:
         self.pg.load_environment(SIMULATION_ENVIRONMENTS["Curved Gridroom"])
 
         body_mass = X650_BODY_MASS + WINCH_MASS
+        if ROTOR_LAMBDA > 0.0:
+            from fsc_aerial_manipulation.rotorcraft import x650_bare_frame_utils as _xb
+            _xb.MOTOR_CALIBRATIONS["MN4014"]["rotor_lambda"] = ROTOR_LAMBDA
+        print(f"[SLUNG-SIM] calibration: inertia {INERTIA or 'X650_BODY_INERTIA (CAD)'}, rotor lambda "
+              f"{ROTOR_LAMBDA or 'bench default'}", flush=True)
         self.drone_path = spawn_x650_with_mavlink(
             px4_path=self.pg.px4_path, px4_default_airframe=self.pg.px4_default_airframe, vehicle_id=0,
             spawn_pos=tuple(SPAWN_ROOT), spawn_euler=(0.0, 0.0, 0.0), enable_lockstep=PX4_LOCKSTEP,
-            body_mass=body_mass)
+            body_mass=body_mass, body_inertia=INERTIA)
 
         # body origin (the cable attachment) in the world, from the asset's root->body offset
         asset = Usd.Stage.Open(X650_USD)
@@ -292,7 +306,7 @@ class SlungSim:
                 break
             self.world.step(render=False)
         self.world.reset()
-        apply_x650_mass_properties(_VehicleShim(self.drone_path, self.world), body_mass=body_mass)
+        apply_x650_mass_properties(_VehicleShim(self.drone_path, self.world), body_mass=body_mass, body_inertia=INERTIA)
 
         body = con.find_rigidbody_prim(stage, self.drone_path)
         uav_path = body.GetPath().pathString
