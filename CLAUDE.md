@@ -15,6 +15,15 @@ Push over SSH (the key is the lab member Logical12345; `gh` is logged in as Logi
 repo: the CAD meshes `~/vtol_cad_usd` (27 MB; without them the CAD airframe renders as boxes), the build-plan workbook
 `~/Downloads/VTOL_Building_Plan.xlsx`, the bags. The 4101 airframe PX4 boots (its ROMFS copy) differs from
 `px4/airframes/4101_fsc_quad_tiltrotor` here (SYS_HAS_NUM_ASPD 0, CA_SV_TL*_CT 0 vs 1/1) -- not yet reconciled.
+**2026-12-02: THE TRANSITION SCHEDULE NO LONGER READS OUTSIDE THE REPOSITORIES.** nmpc6.Schedule -> lib/fsc_transition_ref.py
+used to import `transition_reference_consistent` + `config.py` at run time from ~/Documents/.../AVTOL_Work-main (AVTOL_REF_DIR,
+silent fall-back to `transition_reference.py`): a fresh machine could not start a cascade. The generator is now
+`lib/transition_schedule.py` in the controller (from_params + the coupled thrust/tilt solver, reduced, arithmetic in the
+original's order; no physical defaults -- the original's were the 1325 kg AVTOL's). BIT-IDENTICAL: 4 airframe/water configs
+x 86 consumed arrays, the mission profile and 20000 solver calls; identity hashes steso 03d9a349..., IMU 4a557a30... with the
+AVTOL folder blocked from import. `tests/test_transition_schedule.py` pins self-containment and, when the original is on the
+machine, bitwise parity (mutation-checked). AVTOL_REF_DIR is gone (the launcher forward is now empty). The GS's offline
+exporter (tools/export_reference_trajectory.py) still uses the AVTOL generators -- authoring only, not needed to fly.
 
 
 # ★★★★★ 2026-11-02: SIM_TIME=1 -- ONE CLOCK FOR THE WHOLE LOOP. THE SIMULATOR'S TIME (= PX4's) IS NOW THE ONLY

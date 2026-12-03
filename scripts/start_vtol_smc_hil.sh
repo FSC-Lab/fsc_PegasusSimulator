@@ -143,7 +143,7 @@ SMC_LEAD="${SMC_LEAD:-30.0}"                      # SMC setpoint lead distance [
 [[ "$SMC_LEAD" == *.* ]] || SMC_LEAD="${SMC_LEAD}.0"   # so the inner NMPC can build to wing-borne speed
 FW_VCRUISE="${FW_VCRUISE:-15.0}"                  # AVTOL-scaled profile cruise speed (full wing-borne >13.3)
 [[ "$FW_VCRUISE" == *.* ]] || FW_VCRUISE="${FW_VCRUISE}.0"
-AVTOL_ENV="${AVTOL_REF_DIR:+AVTOL_REF_DIR=\"$AVTOL_REF_DIR\" }"   # pass through if set (default path works)
+AVTOL_ENV=""   # was the AVTOL_REF_DIR forward; nothing reads it since the schedule moved in-repo (2026-12-02)
 # ★ THE WATER MASS GOES TO EVERY PANE. VTOL_TANK_KG (0.1 / 0.502 / 0.7) is read by the plant
 # (slosh.default_tank) AND by every controller (so3.M = airframe + it). A pane does not inherit
 # this shell, so it is written INLINE on each command below; a pane it does not reach flies
