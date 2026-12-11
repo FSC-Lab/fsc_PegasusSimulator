@@ -207,6 +207,10 @@ class VTOLPx4HilApp:
                       + (f", ROS state node spun every {os.environ['SIM_ROS_SPIN_EVERY']} steps"
                          if (os.environ.get("SIM_ROS_SPIN_EVERY", "") or "1") != "1" else "")
                       + (", chase camera OFF" if os.environ.get("PEGASUS_CHASE_CAM", "1") in ("0", "", "false", "False") else ""))
+        # where the plant's attitude is read (vehicle.py ATTITUDE_SOURCE; PEGASUS_ATT_SOURCE=usd = the pre-2026-12-11 source)
+        from pegasus.simulator.logic.vehicles.vehicle import ATTITUDE_SOURCE as _att_src
+        carb.log_warn("[VTOL] attitude: " + ("physx (fresh every physics step)" if _att_src == "physx"
+                                              else "usd (refreshed once per rendered frame; legacy)"))
 
     def run(self):
         self.timeline.play()

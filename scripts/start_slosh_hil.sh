@@ -241,6 +241,7 @@ BANNER=$(echo "$PANE" | grep -c "VTOL_SLOSH set")
 # (the first crosswind launch failed READY on exactly that, 2026-09-16)
 WIND_LINE=$(echo "$PANE" | grep -o "\[VTOL\] wind:.*" | tail -1 | cut -c1-120)
 CLOCK_LINE=$(echo "$PANE" | grep -o "\[VTOL\] clock:.*" | tail -1 | cut -c1-400)   # once, at spawn: read early too
+ATT_LINE=$(echo "$PANE" | grep -o "\[VTOL\] attitude: [a-z]*" | tail -1)               # the plant's attitude source, logged once
 if [ "$WANT_SLOSH" = "1" ] && [ "$BANNER" -lt 1 ]; then
   echo "[slosh_hil] !! ASKED FOR THE TANK MODEL AND DID NOT GET IT."
   echo "[slosh_hil]    Isaac never logged 'VTOL_SLOSH set -> VTOLSlosh model'."
@@ -715,6 +716,13 @@ _p4_refuse(){ echo "[slosh_hil] !! $1 was asked for but Isaac logged '${CLOCK_LI
   && ! echo "$CLOCK_LINE" | grep -q "spun every $SIM_ROS_SPIN_EVERY steps" && _p4_refuse "SIM_ROS_SPIN_EVERY=$SIM_ROS_SPIN_EVERY"
 case "${PEGASUS_CHASE_CAM:-1}" in 0|false|False) echo "$CLOCK_LINE" | grep -q "chase camera OFF" || _p4_refuse "PEGASUS_CHASE_CAM=0";; esac
 [ -n "${SIM_RENDER_HZ:-}${SIM_REALTIME:-}${SIM_ROS_SPIN_EVERY:-}" ] && say "    simulator: ${CLOCK_LINE#*clock: }"
+# ★ THE PLANT'S ATTITUDE SOURCE (2026-12-11): PhysX every physics step by default; PEGASUS_ATT_SOURCE=usd = the old
+# once-per-rendered-frame read. Isaac must report the one asked for (the variable travels inline on the pane line).
+ATT_WANT=physx; [ "$(echo "${PEGASUS_ATT_SOURCE:-}" | tr 'A-Z' 'a-z')" = usd ] && ATT_WANT=usd
+if [ "${ATT_LINE#*attitude: }" != "$ATT_WANT" ]; then
+  echo "[slosh_hil] !! attitude source $ATT_WANT expected but Isaac logged '${ATT_LINE:-no [VTOL] attitude: line}'. Not READY."; exit 1
+fi
+say "    plant attitude: $ATT_WANT"
 
 if [ "${SIM_TIME:-0}" = 1 ]; then
   if ! echo "$CLOCK_LINE" | grep -q "simulated (SIM_TIME=1)"; then
@@ -767,7 +775,7 @@ say "    recording: $BAG_DIR/$BAG"
 printf '%s  model=%-10s branch=%-18s commit=%-9s dirty=%-3s bag=%s\n' \
   "$(date '+%Y-%m-%d %H:%M:%S')" \
   "$([ "$WANT_SLOSH" = 1 ] && echo VTOLSlosh || echo VTOL)" \
-  "$BRANCH" "$COMMIT" "$DIRTY" "$BAG_DIR/$BAG  cascade=$(basename "${CASC_NODE_PY:-nmpc_cascade_node.py}")  water=${VTOL_TANK_KG}kg tank=${VTOL_TANK} tank_R=${VTOL_TANK_R:-0.0414} tank_dx=${VTOL_TANK_DX} l1=${CASC_L1} simtime=${SIM_TIME:-0}${SIM_THROTTLE_MS:+ throttle_ms=$SIM_THROTTLE_MS}${SIM_RENDER_HZ:+ render_hz=$SIM_RENDER_HZ}${SIM_REALTIME:+ realtime=$SIM_REALTIME}${SIM_ROS_SPIN_EVERY:+ ros_spin_every=$SIM_ROS_SPIN_EVERY}${PEGASUS_CHASE_CAM:+ chase_cam=$PEGASUS_CHASE_CAM}${BAG_BEST_EFFORT:+ bag_best_effort=$BAG_BEST_EFFORT} state=${CASC_STATE:-mocap}${GEO_STATE:+ geo_state=$GEO_STATE} af=$AF_DIGEST ekf=${EKF_SOURCE:-ev}${VTOL_GPS_HZ:+ gps_hz=$VTOL_GPS_HZ}${VTOL_GPS_SIGMA:+ gps_sigma=$VTOL_GPS_SIGMA} aspd=${CASC_ASPD:-none}${HW:+ hw=$HW}${VTOL_WIND:+ wind=$VTOL_WIND}${VTOL_TURB:+ turb=$VTOL_TURB}${ADAPTIVE_NODE_PY:+ anode=$(basename "$ADAPTIVE_NODE_PY")}${ABANNER:+  adaptive: $ABANNER}${IBANNER:+  $IBANNER}${JBANNER:+  indi: $JBANNER}${JREF:+  indi_ref: $JREF}" >> "$LAUNCH_LOG"
+  "$BRANCH" "$COMMIT" "$DIRTY" "$BAG_DIR/$BAG  cascade=$(basename "${CASC_NODE_PY:-nmpc_cascade_node.py}")  water=${VTOL_TANK_KG}kg tank=${VTOL_TANK} tank_R=${VTOL_TANK_R:-0.0414} tank_dx=${VTOL_TANK_DX} l1=${CASC_L1} simtime=${SIM_TIME:-0}${SIM_THROTTLE_MS:+ throttle_ms=$SIM_THROTTLE_MS}${SIM_RENDER_HZ:+ render_hz=$SIM_RENDER_HZ}${SIM_REALTIME:+ realtime=$SIM_REALTIME}${SIM_ROS_SPIN_EVERY:+ ros_spin_every=$SIM_ROS_SPIN_EVERY}${PEGASUS_CHASE_CAM:+ chase_cam=$PEGASUS_CHASE_CAM}${BAG_BEST_EFFORT:+ bag_best_effort=$BAG_BEST_EFFORT} att=$ATT_WANT state=${CASC_STATE:-mocap}${GEO_STATE:+ geo_state=$GEO_STATE} af=$AF_DIGEST ekf=${EKF_SOURCE:-ev}${VTOL_GPS_HZ:+ gps_hz=$VTOL_GPS_HZ}${VTOL_GPS_SIGMA:+ gps_sigma=$VTOL_GPS_SIGMA} aspd=${CASC_ASPD:-none}${HW:+ hw=$HW}${VTOL_WIND:+ wind=$VTOL_WIND}${VTOL_TURB:+ turb=$VTOL_TURB}${ADAPTIVE_NODE_PY:+ anode=$(basename "$ADAPTIVE_NODE_PY")}${ABANNER:+  adaptive: $ABANNER}${IBANNER:+  $IBANNER}${JBANNER:+  indi: $JBANNER}${JREF:+  indi_ref: $JREF}" >> "$LAUNCH_LOG"
 
 say "READY -- $([ "$WANT_SLOSH" = 1 ] && echo "TANK MODEL (VTOLSlosh, tank $([ -n "$TANK_LINE" ] && echo MOUNTED || echo none))" || echo 'baseline VTOL') confirmed in Isaac."
 say "        bag $BAG_DIR/$BAG   provenance appended to $LAUNCH_LOG"

@@ -2,6 +2,34 @@
 # Plan: https://claude.ai/code/artifact/7d8de8f4-dde5-4efa-b16e-fc97fb217d78
 # This section exists only on the `slosh` branch. `pre-slosh` is the baseline.
 
+# ★★★★★ 2026-12-11: THE PLANT'S ATTITUDE WAS REFRESHED ONCE PER RENDERED FRAME -- EVERY HIL BAG BEFORE TODAY. FIXED.
+**FOUND BY THE LOOP / AERO AUDIT.** `Vehicle.update_state` read the quaternion from the USD stage
+(`omni.usd.get_world_transform_matrix`), which PhysX writes back once per RENDERED frame; position, velocity and rates
+came from PhysX every physics step. Measured on bags (`scripts/ana_att_fresh.py`): quaternion identical to the previous
+sample 75% of the time while rotating at render 60, **96% at `SIM_RENDER_HZ=10`**; held 16 / 100 ms; the jump at a
+refresh up to 0.95 deg / **5.8 deg** (corridor p99 3.4). Every consumer of `state.attitude` had it: the aero's body
+velocity and rates, the wind, the tank, the IMU and magnetometer, `/uav_0/state/pose` -> mocap -> every controller.
+`ana_force_model.py` cannot see it (plant and model share the attitude). **All Phase 4 paced runs (11-02) used render 10,
+so they flew a 10 Hz attitude; paced-vs-unpaced differences there are confounded with it.**
+**FIX:** the PhysX pose `update_state` already fetches (`pose.r`), every step. `PEGASUS_ATT_SOURCE=usd` = the old source
+(all launchers forward it); scene 03 logs `[VTOL] attitude: physx|usd`, `start_slosh_hil.sh` refuses READY on a mismatch
+and writes `att=` in the launch log. **FLOWN (plan A, tank cascade, straight 800 m + BT, SIM_TIME=1; bags
+slosh_20261211_165739 paced / _170231 unpaced):** 0.0% repeated quaternions, step / (|w| dt) = 1.00; both LANDED
+0.02-0.03 m, 0 solve failures; against the 11-02 references cruise z rms **0.043 -> 0.020 (paced), 0.044 -> 0.011
+(unpaced)**, transition 9.28 -> 9.36 s, BT stop 10.1 -> 11.0 s (time to 2 m/s 9.4 -> 10.2), paced elevator-at-limit
+0.08-0.16 -> 0.01 s. One flight each. NOT re-flown on the fix: the base cascade's paced crash, the INDI family.
+`multirotors/ideal_quadrotor.py` has the same USD read (not changed). `scripts/ana_force_model.py` is now per-rotor
+(a per-pair airframe read a false -0.3..-1.4 N vertical gap) and drops repeated stamps (NaN moments on sim-time bags);
+on the plan aircraft it closes to y 0.02 / z 0.05 N rms in cruise, pitch +0.10 N.m (cruise only, cause open).
+**THE AUDIT'S OTHER FINDINGS, NOT FIXED (they change the plant model and its controller copies; wait for the CFD aero):**
+(1) in a crosswind hover the stalled-wing terms take alpha from (u, w) but the dynamic pressure of the whole airspeed:
+6 m/s pure crosswind = 5 N of side force level, 20 N at 0.5 deg of lean (broadside plate ~4.4 N); (2) the sideslip
+MOMENTS are not saturated though the side force is: weathercock 1.87 N.m at 6 m/s vs ~0.85 for the fin as a plate
+(the 09-21 "fin wins above ~4 m/s" is then nearer 5.5), pitch moment flips +-0.39 N.m backing up at 5 m/s, surfaces
+keep forward-flight authority at any flow angle; (3) the aero centre follows the CG (`VTOL_CG_DX`, an offset tank):
+no lift x dx moment, so the CG-error studies tested the rotor arm only. NOT MODELLED: slipstream on wing / tail, rotor
+download, ground effect, rotor inflow from body rates, windmilling drag, wind shear, battery sag.
+
 # ★★★★ 2026-11-30: EVERY REPO OF THE BUILD IS ON GITHUB (FSC-Lab), PAIRED BRANCHES, TAGS pre-slosh + hw-transfer-1.
 | repo | branch | note |
 |---|---|---|

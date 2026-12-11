@@ -6,6 +6,7 @@
 """
 
 # Numerical computations
+import os
 import numpy as np
 from scipy.spatial.transform import Rotation
 
@@ -24,6 +25,17 @@ from omni.isaac.dynamic_control import _dynamic_control
 from pegasus.simulator.logic.state import State
 from pegasus.simulator.logic.interface.pegasus_interface import PegasusInterface
 from pegasus.simulator.logic.vehicle_manager import VehicleManager
+
+
+# ★ ATTITUDE SOURCE (2026-12-11). The quaternion used to be read from the USD stage
+# (omni.usd.get_world_transform_matrix), which PhysX writes back only once per RENDERED frame, while
+# position / velocity / rates came from PhysX every physics step: the attitude every consumer saw (the
+# aero's body velocity, the wind, the tank, the IMU and magnetometer, the published pose -> mocap -> the
+# controllers) was held for 16 ms at the default 60 Hz render and 100 ms at SIM_RENDER_HZ=10 (measured on
+# flown bags: 75% / 96% of consecutive samples identical while rotating; up to 0.95 / 5.8 deg stale).
+# Default now: the PhysX pose that update_state already fetches, fresh every step.
+# PEGASUS_ATT_SOURCE=usd reproduces the old behaviour (for A/B against earlier flights).
+ATTITUDE_SOURCE = "usd" if os.environ.get("PEGASUS_ATT_SOURCE", "physx").strip().lower() == "usd" else "physx"
 
 
 def get_world_transform_xform(prim: Usd.Prim):
@@ -324,11 +336,22 @@ class Vehicle(Robot):
         # Get the current position and orientation in the inertial frame
         pose = self.get_dc_interface().get_rigid_body_pose(body)
 
-        # Get the attitude according to the convention [w, x, y, z]
-        prim = self._world.stage.GetPrimAtPath(self._stage_prefix + "/body")
-        rotation_quat = get_world_transform_xform(prim).GetQuaternion()
-        rotation_quat_real = rotation_quat.GetReal()
-        rotation_quat_img = rotation_quat.GetImaginary()
+        # The attitude [qx, qy, qz, qw]: the PhysX pose of this very step (see ATTITUDE_SOURCE above). The
+        # USD transform is the fallback for a pose PhysX has not filled in yet (a zero quaternion before the
+        # first step) and the legacy source.
+        attitude = None
+        if ATTITUDE_SOURCE == "physx":
+            q = np.array([pose.r.x, pose.r.y, pose.r.z, pose.r.w], dtype=float)
+            qn = float(np.linalg.norm(q))
+            if np.isfinite(qn) and qn > 1e-6:
+                attitude = q / qn
+        if attitude is None:
+            prim = self._world.stage.GetPrimAtPath(self._stage_prefix + "/body")
+            rotation_quat = get_world_transform_xform(prim).GetQuaternion()
+            rotation_quat_img = rotation_quat.GetImaginary()
+            attitude = np.array(
+                [rotation_quat_img[0], rotation_quat_img[1], rotation_quat_img[2], rotation_quat.GetReal()]
+            )
 
         # Get the angular velocity of the vehicle expressed in the inertial frame of reference
         ang_vel = self.get_dc_interface().get_rigid_body_angular_velocity(body)
@@ -352,9 +375,7 @@ class Vehicle(Robot):
         self._state.position = np.array(pose.p)
 
         # Get the quaternion according in the [qx,qy,qz,qw] standard
-        self._state.attitude = np.array(
-            [rotation_quat_img[0], rotation_quat_img[1], rotation_quat_img[2], rotation_quat_real]
-        )
+        self._state.attitude = attitude
 
         # Express the velocity of the vehicle in the inertial frame X_dot = [x_dot, y_dot, z_dot]
         self._state.linear_velocity = np.array(linear_vel)

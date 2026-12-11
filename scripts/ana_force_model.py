@@ -115,7 +115,7 @@ tg = np.arange(T[0], T[-1], DT)
 th_cmd = hold(Tm, TH, tg - TRANSPORT); sv_cmd = hold(Ts, SV, tg - TRANSPORT)
 om = np.zeros((len(tg), 4)); om[0] = th_cmd[0]
 surf = np.zeros((len(tg), 3)); tilt = np.zeros(len(tg))
-a_sp = DT / float(so3._AF.rotors.tau_spin); a_sv = DT / float(so3._AF.surfaces.tau)
+a_sp = DT / so3._AF.rotors.per_rotor('tau_spin'); a_sv = DT / float(so3._AF.surfaces.tau)
 slew = math.radians(float(so3._AF.surfaces.rate_deg_s)) * DT / math.radians(float(so3._AF.surfaces.max_deflection_deg))
 tslew = math.radians(float(so3._AF.tilt.rate_deg_s)) * DT
 for k in range(1, len(tg)):
@@ -125,13 +125,18 @@ for k in range(1, len(tg)):
     tc = float(np.clip(sv_cmd[k, 0] * math.radians(TILT_MAX), math.radians(TILT_MIN), math.radians(TILT_MAX)))
     tilt[k] = tilt[k - 1] + np.clip(tc - tilt[k - 1], -tslew, tslew)
 
-n_max = so3.PROP_OMEGA_MAX / (2 * math.pi); D = so3.PROP_D; J0 = so3.PROP_J0
-ct0 = so3.MAX_THRUST / (so3.RHO * n_max ** 2 * D ** 4)
+_R = so3._AF.rotors
+_nmax = _R.per_rotor('omega_max') / (2 * math.pi); _D = _R.per_rotor('prop_d'); _J0 = _R.per_rotor('prop_j0')
+_ct0 = _R.per_rotor('max_thrust') / (so3.RHO * _nmax ** 2 * _D ** 4); _CQ = _R.per_rotor('cq')
+# per ROTOR (FL, FR, RL, RR): an airframe file with rear_<key> overrides (the plan aircraft) has two propellers.
+# The vehicle-wide so3.MAX_THRUST / PROP_* / CQ are the FRONT pair's and read a false -0.3..-1.4 N vertical gap on it.
+if len({float(x) for x in _R.per_rotor('max_thrust')}) > 1:
+    print('per-pair rotors: max_thrust', _R.per_rotor('max_thrust'), 'cq', _CQ, 'J0', _J0, 'tau_spin', _R.per_rotor('tau_spin'))
 
 
-def thrust(omf, v_ax):
-    n = omf * n_max
-    return max(0.0, so3.RHO * D * D * (ct0 * (n * D) ** 2 - (ct0 / J0) * (n * D) * v_ax))
+def thrust(omf, v_ax, j):
+    n = omf * _nmax[j]; D = _D[j]
+    return max(0.0, so3.RHO * D * D * (_ct0[j] * (n * D) ** 2 - (_ct0[j] / _J0[j]) * (n * D) * v_ax))
 
 
 # ---- the plant's acceleration ----
@@ -168,9 +173,9 @@ for i in range(0, len(T), 3):
     t = T[i]; R = Rm(Q[i]); vb = R.T @ Vw[i]
     k = min(int((t - tg[0]) / DT), len(tg) - 1); b = tilt[k]
     vax_f = vb[0] * math.sin(b) + vb[2] * math.cos(b); vax_r = vb[2]
-    Tf = thrust(om[k, 0], vax_f) + thrust(om[k, 1], vax_f); Tr = thrust(om[k, 2], vax_r) + thrust(om[k, 3], vax_r)
+    Tf = thrust(om[k, 0], vax_f, 0) + thrust(om[k, 1], vax_f, 1); Tr = thrust(om[k, 2], vax_r, 2) + thrust(om[k, 3], vax_r, 3)
     F_rot = Tf * np.array([math.sin(b), 0, math.cos(b)]) + np.array([0, 0, Tr])
-    da, de, dr = surf[k] * math.radians(25.0)          # servo order: aileron, elevator, rudder
+    da, de, dr = surf[k] * math.radians(float(so3._AF.surfaces.max_deflection_deg))          # servo order: aileron, elevator, rudder
     Fa = np.array(AERO(vb, W[i], de, da, dr)[0]).ravel()
     F_true_b = R.T @ (so3.M * Aw[i] - so3.M * g)
     Fs = np.array([np.interp(t, tt, tru[:, 2]), np.interp(t, tt, tru[:, 3])]) if tt is not None else np.zeros(2)
@@ -217,6 +222,8 @@ tw = rows("/state/twist", TwistStamped)
 Mres = None
 if tw and not WALL:
     Tw = np.array([t for t, _ in tw]); Wb = np.array([[m.twist.angular.x, m.twist.angular.y, m.twist.angular.z] for _, m in tw])
+    # a SIM_TIME=1 bag stamps on /clock's 4 ms quantum: repeated stamps make np.gradient divide by zero (NaN moments)
+    Tw, _iu = np.unique(Tw, return_index=True); Wb = Wb[_iu]
     Wd = np.gradient(Wb, Tw, axis=0) / (RTF if RTF == RTF else 1.0)     # bag clock -> plant seconds
     ker = np.ones(9) / 9.0
     Wd = np.column_stack([np.convolve(Wd[:, j], ker, mode="same") for j in range(3)])
@@ -231,12 +238,12 @@ if tw and not WALL:
         t = T[i]; R = Rm(Q[i]); vb = R.T @ Vw[i]
         k = min(int((t - tg[0]) / DT), len(tg) - 1); b = tilt[k]
         vax_f = vb[0] * math.sin(b) + vb[2] * math.cos(b); vax_r = vb[2]
-        Ti = [thrust(om[k, 0], vax_f), thrust(om[k, 1], vax_f), thrust(om[k, 2], vax_r), thrust(om[k, 3], vax_r)]
+        Ti = [thrust(om[k, 0], vax_f, 0), thrust(om[k, 1], vax_f, 1), thrust(om[k, 2], vax_r, 2), thrust(om[k, 3], vax_r, 3)]
         M_rot = np.zeros(3)
         for j in range(4):
             bj = b * so3.TILTABLE[j]; d = np.array([math.sin(bj), 0.0, math.cos(bj)])
-            M_rot += np.cross(so3.RPOS[j], Ti[j] * d) - so3.SPIN[j] * so3.CQ * Ti[j] * d
-        da_, de_, dr_ = surf[k] * math.radians(25.0)
+            M_rot += np.cross(so3.RPOS[j], Ti[j] * d) - so3.SPIN[j] * _CQ[j] * Ti[j] * d
+        da_, de_, dr_ = surf[k] * math.radians(float(so3._AF.surfaces.max_deflection_deg))
         Fa, Ma = AERO(vb, W[i], de_, da_, dr_); Fa = np.array(Fa).ravel(); Ma = np.array(Ma).ravel()
         wi = W[i]; wd = np.array([np.interp(t, Tw, Wd[:, j]) for j in range(3)])
         M_true = Imat @ wd + np.cross(wi, Imat @ wi)
