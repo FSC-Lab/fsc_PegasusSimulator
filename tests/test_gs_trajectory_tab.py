@@ -444,7 +444,22 @@ sent.clear()
 tab._mocap_pos = np.array([3.0, 4.0, 0.1]); tab._mocap_vel = np.zeros(3)
 tab._on_land(); tab._land_timer.stop(); tab._land_poll()
 assert any(len(a) > 2 and a[2] == 21196.0 for a in sent) and "disarmed" in tab.lbl_veh.text(), (sent, tab.lbl_veh.text())
-tab._send_cmd, tab._stop_auto_arm = _send, _stop
 print("land poll: 120 s still in the air -> no disarm, says so; on the ground -> forced disarm OK")
+
+# THE DISARM BUTTON IS REFUSED UNLESS LOW *AND* STILL (2026-12-11). Its guard read `z > 0.5 and speed > 0.5`, so a
+# quiet hover at any altitude was NOT refused -- and the button sends the FORCED disarm (21196).
+for pos, vel, want_sent, what in (
+        ((3.0, 4.0, 30.0), (0.05, 0.0, 0.05), False, "a still hover at 30 m"),
+        ((3.0, 4.0, 30.0), (4.0, 0.0, 0.0), False, "flying at 30 m"),
+        ((3.0, 4.0, 0.2), (2.0, 0.0, 0.0), False, "moving at 2 m/s near the ground"),
+        ((3.0, 4.0, 0.2), (0.0, 0.0, 0.0), True, "on the ground, still")):
+    sent.clear()
+    tab._mocap_pos = np.array(pos); tab._mocap_vel = np.array(vel)
+    tab._on_disarm()
+    forced = any(len(a) > 2 and a[2] == 21196.0 for a in sent)
+    assert forced == want_sent, f"DISARM with {what}: forced disarm {'sent' if forced else 'not sent'} ({tab.lbl_veh.text()})"
+    assert want_sent or "refused" in tab.lbl_veh.text(), tab.lbl_veh.text()
+tab._send_cmd, tab._stop_auto_arm = _send, _stop
+print("DISARM: refused in a still hover, in flight and while moving; sent on the ground at rest OK")
 
 print("\nALL GUI SMOKE CHECKS PASSED")

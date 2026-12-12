@@ -2,6 +2,59 @@
 # Plan: https://claude.ai/code/artifact/7d8de8f4-dde5-4efa-b16e-fc97fb217d78
 # This section exists only on the `slosh` branch. `pre-slosh` is the baseline.
 
+# ★★★★★ 2026-12-11 (evening): THE CONTROL-METHOD + STATE-MACHINE AUDIT. FOUR FIXES IN; THE REST IS LISTED, NOT FIXED.
+**METHOD:** the cascade node's own state machine read in full, four parallel read-only reviews (inner laws, outer +
+references, safe controller, GS / driver / wrapper state machines), every top finding re-checked by reading or by a
+probe. Signs, the allocation (B_rot vs the plant to 1e-13, both airframes), per-pair handling inside inner_step,
+build_ode6 vs the plant and the activation gating all check out. The defects are in paths no gate or flight exercises.
+**FIXED (controller + GS + `tests/test_fallback_paths.py`, each mutation-checked; suite 42/42; flown: plan A tank
+cascade LANDED 0.02 m, 0 solve failures, timings unchanged):**
+(1) **"safe hover" was a thrust CUT:** `safe_hover()` (upset branch, stale state, exception, the ticks before the first
+outer package) and the safe controller's exception fallback used weight / 4 / max_thrust -- the flat map -- on the
+quadratic propeller: 27% of weight on the CAD airframe, 51% on plan A. Both now go through `thrust_to_throttle`. So the
+11-02 stale-mocap crash (rotors up at 14 m/s) was ALSO a thrust cut. **IDENTITY MOVES, from this alone** (the gate's
+first ticks use it; with that one function reverted both hashes are the old ones): **steso
+`4ba74418f2268540174fd495e448a089`, IMU `ca1d9e81cc8367d4b9170c6468f363ac`** (was 03d9a349... / 4a557a30...).
+(2) **GS DISARM** read `z > 0.5 and speed > 0.5`: a still hover at 30 m was force-disarmed. Now refused unless z < 0.5
+AND speed < 0.5 (so also refused on a pad above 0.5 m). (3) **RE-ENGAGE in one process:** `_engage` did not reset the
+hover hold (a second engage 800 m away read he=+800 m and flew back toward the old stop point on the old heading),
+`track0` (cross-track -358 m from the FIRST engage point), the doublet or `_t_prev`; `Outer.reset()` kept the last
+request (a cruise package 14 ms after a reset; a standby node solved at 20 Hz forever). All reset now; `Outer.idle()`
+on standby; a generation counter drops a solve that straddles a reset. Scripted flights restart the stack and never saw
+it; a GS session would. (4) **THE OUTER SOLVER WAS INFEASIBLE OUTSIDE ITS STATE BOX:** stage 0 is pinned to x0 AND was
+boxed (theta -30..+20 deg, |q| 3, |vz| 12), so past the box every solve failed and the last package flew on to the 45 deg
+upset branch. Now the violated bound is moved out to x0 + margin on every stage (inside the box: the same arrays, bit
+for bit). Gate A/B, 7 cells x 16 seeds (`~/flight_bags/robust/audit_fix_{head,before,after}`): the flying cells are
+identical; ctrl x0.6 is still 0/16 but its failed solves go 1025 -> 9 -- the cascade is gone, the flight is not saved.
+**★ THE 09-21 ROBUSTNESS TABLE IS STALE:** on the COMMITTED tree before these fixes cg -1.5 cm (was 0/16), spin 0.20 s
+pinned at 0.067 (was the cliff), inertia x0.6 and J0 0.71 (was pk 19.9) all fly 16/16, BT pk 12.5-14.1. Not attributed
+(the 09-22 elevator-sign fix is the candidate). Re-run cells_mn4014.txt before quoting any tolerance.
+**OPEN, HIGH (need a design decision):** (a) **GS: deactivation is unconditional, engage is conditional, nobody reads
+`engage_refused`.** In CRUISE the ctrl dropdown, a second "Run", TAKEOFF/LAND/GO-HOLD each leave no controller
+publishing or hand a cruising aircraft to `geometric`; STOP + SAFE HOVER above 4 m/s clears `decel_now` (the cascade
+re-accelerates) and hands over after 12 s; the backtrans 90 s timeout hands over at any speed. (b) **PLAN A's cruise
+reference is not a trim:** front hubs ABOVE the CG make `trim_split`'s 2x2 singular at ~87 deg of tilt; `Schedule.at(16)`
+returns Tf 0 / Tr 10 with qdot 6.3 rad/s^2 (`audit_cascade.py` FAILS on the plan file; it had only been run on the
+CAD's). Flown anyway (the solver absorbs it; uref and the fallback are wrong). The elevator should be the pitch unknown
+there. (c) **Safe controller:** no stale-state guard (inverted in 2 s if the gap comes mid-manoeuvre); activation with
+the nose past vertical seeds yaw 180 deg off = the SE(3) singularity, zero moment, ground (`atan2(R10-R01, R00+R11)`
+recovers); the setpoint is not held at the vehicle while disarmed (a late arm = 6-10 m/s climb); a NaN yaw in a
+reference latches zero throttle; any yaw step >= 30 deg trips the weathervane and a streamed reference re-arms it every
+message; `auto_arm` re-requests OFFBOARD every 0.5 s (hardware: fights a safety pilot). (d) **B_rot is near-singular at
+small AFT tilt** (cond 1161 at -8 deg CAD, 465 at -4 deg plan; the docstring's 33.8 was 0..90 only): a yaw demand there
+strips roll/pitch through the single desaturation scale; every back-transition crosses it.
+**OPEN, SMALLER:** the forward reference ramps over the horizon even when v_cmd is held (= the 0.6 m/s "vs bias");
+`_guide_decel` latches (a wp/loiter/hold after rth leaves a hover with no hold and no stopped=1) and a `decel_now` stop
+never reports stopped=1 (`_is_stopped` needs mode rth); the slosh direct cancellation is dropped during the L1 hold
+(= the whole back-transition and stop) and frozen in INDI full; the yaw integral is frozen, not faded, once wing-borne;
+the wind filter is stepped by both loops (tau 1 s, not 2); a tailwind ground stop is clamped to zero AIRSPEED;
+"vcruise IGNORED while active" is not ignored; the GS pushes the CAD's propeller (`CASC_OVERRIDES`) to a plan-airframe
+cascade; `fly_transition.py`: STAGE + GUIDE flies the plan after a NO-GO, leaves v_cap 0 on the node, approach timeout
+descends diagonally; `fly_slosh_mission.sh`: a 2nd run on one stack is scored on the 1st bag, the NO-BAG row dies under
+set -u. **CHECKERS WITH BLIND SPOTS:** `audit_inner_loops.py`'s INDI rows never run the INDI law (no L1 -> it refuses
+and returns the geometric one); `audit_reference.py` cannot fail (always exits 0); `test_tank_schedule`'s trim check
+compares trim_split to itself.
+
 # ★★★★★ 2026-12-11: THE PLANT'S ATTITUDE WAS REFRESHED ONCE PER RENDERED FRAME -- EVERY HIL BAG BEFORE TODAY. FIXED.
 **FOUND BY THE LOOP / AERO AUDIT.** `Vehicle.update_state` read the quaternion from the USD stage
 (`omni.usd.get_world_transform_matrix`), which PhysX writes back once per RENDERED frame; position, velocity and rates
@@ -15,9 +68,10 @@ so they flew a 10 Hz attitude; paced-vs-unpaced differences there are confounded
 (all launchers forward it); scene 03 logs `[VTOL] attitude: physx|usd`, `start_slosh_hil.sh` refuses READY on a mismatch
 and writes `att=` in the launch log. **FLOWN (plan A, tank cascade, straight 800 m + BT, SIM_TIME=1; bags
 slosh_20261211_165739 paced / _170231 unpaced):** 0.0% repeated quaternions, step / (|w| dt) = 1.00; both LANDED
-0.02-0.03 m, 0 solve failures; against the 11-02 references cruise z rms **0.043 -> 0.020 (paced), 0.044 -> 0.011
-(unpaced)**, transition 9.28 -> 9.36 s, BT stop 10.1 -> 11.0 s (time to 2 m/s 9.4 -> 10.2), paced elevator-at-limit
-0.08-0.16 -> 0.01 s. One flight each. NOT re-flown on the fix: the base cascade's paced crash, the INDI family.
+0.02-0.03 m, 0 solve failures; against the 11-02 references transition 9.28 -> 9.36 s, BT stop 10.1 -> 11.0 s (time
+to 2 m/s 9.4 -> 10.2; the same in a third flight that evening), paced elevator-at-limit 0.08-0.16 -> 0.01 s. **Cruise z
+rms is NOT improved** (first read as 0.043 -> 0.020 / 0.011; the third post-fix flight, slosh_20261211_201158, reads
+0.048: scatter). One flight each. NOT re-flown on the fix: the base cascade's paced crash, the INDI family.
 `multirotors/ideal_quadrotor.py` has the same USD read (not changed). `scripts/ana_force_model.py` is now per-rotor
 (a per-pair airframe read a false -0.3..-1.4 N vertical gap) and drops repeated stamps (NaN moments on sim-time bags);
 on the plan aircraft it closes to y 0.02 / z 0.05 N rms in cruise, pitch +0.10 N.m (cruise only, cause open).
