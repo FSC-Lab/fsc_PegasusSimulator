@@ -8,6 +8,16 @@ X650 scenarios intended for the outdoor GPS/magnetometer parameter profile.
 ./scripts/outdoor_sim/start_x650_single_drone.sh fsc_lab_machine
 ```
 
+`start_t650_lidar.sh` is the LIDAR-localization baseline: the T650 with an Isaac Sim RTX LIDAR in a
+mesh scene, flown on GPS, with ground truth, IMU, transforms and `/clock` on simulation time.
+
+```bash
+./scripts/outdoor_sim/start_t650_lidar.sh fsc_lab_machine [lidar_model] [lidar_variant]
+rviz2 -d scripts/config/lidar_view.rviz --ros-args -p use_sim_time:=true
+```
+
+Topics and overrides: header of `application/px4_base/08_px4_single_drone_t650_lidar.py`.
+
 For external-vision flight indoors, use the isolated profiles provided by
 `scripts/indoor_sim/archive/start_single_drone_iris.sh` and
 `scripts/indoor_sim/lib/start_single_drone_x650.sh` instead.

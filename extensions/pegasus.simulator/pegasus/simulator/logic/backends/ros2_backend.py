@@ -14,6 +14,7 @@ enable_extension("isaacsim.ros2.bridge")
 import os
 
 import rclpy
+from rclpy.time import Time
 
 # PEGASUS_STATE_PUB_EVERY=N (2026-11-02, default 1): publish the ground-truth state (and TF) every Nth
 # physics step only. At 250 Hz physics its consumer, the mocap emulator, samples at 120 Hz, and these
@@ -77,12 +78,16 @@ class ROS2Backend(Backend):
             >>>  "pub_state": True,                             # Publish the state of the vehicle
             >>>  "pub_tf": False,                               # Publish the TF of the vehicle
             >>>  "sub_control": True,                           # Subscribe to the control topics
+            >>>  "stamp_source": None,                          # Callable returning seconds, used for every header stamp (default: the ROS wall clock)
         """
 
         # Save the configurations for this backend
         self._id = vehicle_id
         self._num_rotors = num_rotors
         self._namespace = config.get("namespace", "drone" + str(vehicle_id))
+
+        # Time source of the header stamps. None = the node's own (wall) clock
+        self._stamp_source = config.get("stamp_source", None)
 
         # Save what whould be published/subscribed
         self._pub_graphical_sensors = config.get("pub_graphical_sensors", True)
@@ -129,6 +134,12 @@ class ROS2Backend(Backend):
             self.tf_broadcaster = TransformBroadcaster(self.node)
     
     
+    def _stamp(self):
+        """Current time for a message header: the configured stamp_source, else the ROS (wall) clock"""
+        if self._stamp_source is None:
+            return self.node.get_clock().now().to_msg()
+        return Time(nanoseconds=int(round(self._stamp_source() * 1e9))).to_msg()
+
     def initialize_publishers(self, config: dict):
 
         # ----------------------------------------------------- 
@@ -179,7 +190,7 @@ class ROS2Backend(Backend):
 
         # Create the transformation from base_link FLU (ROS standard) to base_link FRD (standard in airborn and marine vehicles)
         t = TransformStamped()
-        t.header.stamp = self.node.get_clock().now().to_msg()
+        t.header.stamp = self._stamp()
         t.header.frame_id = self._namespace + '_' + 'base_link'
         t.child_frame_id = self._namespace + '_' + 'base_link_frd'
 
@@ -196,7 +207,7 @@ class ROS2Backend(Backend):
 
         # Create the transform from map, i.e inertial frame (ROS standard) to map_ned (standard in airborn or marine vehicles)
         t = TransformStamped()
-        t.header.stamp = self.node.get_clock().now().to_msg()
+        t.header.stamp = self._stamp()
         t.header.frame_id = "map"
         t.child_frame_id = "map_ned"
         
@@ -231,7 +242,7 @@ class ROS2Backend(Backend):
         accel = AccelStamped()
 
         # Update the header
-        pose.header.stamp = self.node.get_clock().now().to_msg()
+        pose.header.stamp = self._stamp()
         twist.header.stamp = pose.header.stamp
         twist_inertial.header.stamp = pose.header.stamp
         accel.header.stamp = pose.header.stamp
@@ -335,7 +346,7 @@ class ROS2Backend(Backend):
         msg = Imu()
 
         # Update the header
-        msg.header.stamp = self.node.get_clock().now().to_msg()
+        msg.header.stamp = self._stamp()
         msg.header.frame_id = self._namespace + '_' + "base_link_frd"
         
         # Update the angular velocity (NED + FRD)
@@ -357,7 +368,7 @@ class ROS2Backend(Backend):
         msg_vel = TwistStamped()
 
         # Update the headers
-        msg.header.stamp = self.node.get_clock().now().to_msg()
+        msg.header.stamp = self._stamp()
         msg.header.frame_id = "map_ned"
         msg_vel.header.stamp = msg.header.stamp
         msg_vel.header.frame_id = msg.header.frame_id
@@ -387,7 +398,7 @@ class ROS2Backend(Backend):
         msg = MagneticField()
 
         # Update the headers
-        msg.header.stamp = self.node.get_clock().now().to_msg()
+        msg.header.stamp = self._stamp()
         msg.header.frame_id = "base_link_frd"
 
         msg.magnetic_field.x = data["magnetic_field"][0]
@@ -467,13 +478,16 @@ class ROS2Backend(Backend):
         # List all the available writers: print(rep.writers.WriterRegistry._writers)
         render_prod_path = rep.create.render_product(data["stage_prim_path"], [1, 1], name=data["lidar_name"])
 
-        # Create the writer for the lidar
-        writer = rep.writers.get("RtxLidarROS2PublishPointCloud")
+        # Create the writer for the lidar: one cloud per rendered frame, or one per complete scan
+        writer = rep.writers.get("RtxLidarROS2PublishPointCloud" + ("Buffer" if data.get("full_scan", False) else ""))
         writer.initialize(nodeNamespace=self._namespace + str(self._id), topicName=data["lidar_name"] + "/pointcloud", frameId=data["lidar_name"])
         writer.attach([render_prod_path])
 
         # Add the writer to the dictionary
         self.graphical_sensors_writers[data["lidar_name"]] = [writer]
+
+        if not data.get("publish_laserscan", True):
+            return
 
         # Create the writer for publishing a laser scan message along with the point cloud
         writer = rep.writers.get("RtxLidarROS2PublishLaserScan")

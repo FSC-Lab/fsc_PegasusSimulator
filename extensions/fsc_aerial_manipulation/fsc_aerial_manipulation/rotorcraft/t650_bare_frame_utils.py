@@ -72,6 +72,8 @@ def spawn_t650_with_mavlink(
     body_inertia=None,
     graphical_sensors=None,
     pub_graphical_sensors: bool = False,
+    pub_sensors: bool = False,
+    stamp_source=None,
 ):
     """Spawn the bare T650 airframe with a stock Pegasus ``Multirotor`` plus PX4 MAVLink and
     ROS 2 backends, calibrated against the MN4010 + 15x5" bench test. No PX4 SITL is
@@ -94,6 +96,10 @@ def spawn_t650_with_mavlink(
             airframe exactly as before.
         pub_graphical_sensors: forward camera/graphical sensor data on the ROS 2
             backend. Off by default (matches previous behaviour).
+        pub_sensors: publish the IMU, magnetometer and GPS on the ROS 2 backend. Off by
+            default (matches previous behaviour).
+        stamp_source: callable returning the time in seconds for every ROS 2 header stamp,
+            e.g. simulation time. Default None keeps the wall clock.
 
     Returns:
         str: the vehicle stage prefix (drone root path).
@@ -135,7 +141,8 @@ def spawn_t650_with_mavlink(
         vehicle_id=vehicle_id,
         config={
             "namespace": "uav_",
-            "pub_sensors": False,
+            "pub_sensors": pub_sensors,
+            "stamp_source": stamp_source,
             "pub_graphical_sensors": pub_graphical_sensors,
             "pub_state": True,
             "pub_twist": True,
