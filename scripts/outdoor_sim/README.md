@@ -16,6 +16,9 @@ mesh scene, flown on GPS, with ground truth, IMU, transforms and `/clock` on sim
 rviz2 -d scripts/config/lidar_view.rviz --ros-args -p use_sim_time:=true
 ```
 
+Without a display (plain SSH) it runs headless in the calling shell; RTX still renders off screen, so
+the LIDAR works the same. RViz itself needs a display.
+
 Topics and overrides: header of `application/px4_base/08_px4_single_drone_t650_lidar.py`.
 
 For external-vision flight indoors, use the isolated profiles provided by

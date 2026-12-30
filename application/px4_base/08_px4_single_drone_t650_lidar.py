@@ -30,12 +30,14 @@
 |                               frame; costs VRAM and render time (default 0)
 |     PEGASUS_SPAWN_POS         "x,y,z" metres (default 0,0,0.07)
 |     PEGASUS_SPAWN_YAW         degrees (default 0)
+|     PEGASUS_T650_USD          vehicle USD (default: the one in this checkout's rotorcraft/assets)
 |
 |   plus the usual PEGASUS_HEADLESS / PEGASUS_STEPS / PEGASUS_PX4_LOCKSTEP.
 """
 
 # Imports to start Isaac Sim from this script
 import os
+import sys
 
 import carb
 from isaacsim import SimulationApp
@@ -67,6 +69,11 @@ simulation_app = SimulationApp({"headless": HEADLESS, "enable_motion_bvh": MOTIO
 # -----------------------------------
 # The actual script should start here
 # -----------------------------------
+# Use the extensions of the checkout this file is in, ahead of whichever one is pip-installed in Isaac's Python
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", ".."))
+for _extension in ("pegasus.simulator", "fsc_aerial_manipulation"):
+    sys.path.insert(0, os.path.join(REPO_ROOT, "extensions", _extension))
+
 import numpy as np
 import omni.timeline
 import omni.usd
@@ -81,7 +88,7 @@ from pegasus.simulator.logic.interface.pegasus_interface import PegasusInterface
 from pegasus.simulator.logic.graphical_sensors.lidar import Lidar
 
 # Importing the spawn helper loads the ROS 2 backend, which enables the ROS 2 bridge: rclpy must come after it
-from fsc_aerial_manipulation.rotorcraft.t650_bare_frame_utils import spawn_t650_with_mavlink
+from fsc_aerial_manipulation.rotorcraft import t650_bare_frame_utils
 
 import rclpy
 from geometry_msgs.msg import TransformStamped
@@ -162,7 +169,8 @@ class FscLidarSim:
         })
 
         # ---------- Vehicle ----------
-        self.drone_path = spawn_t650_with_mavlink(
+        t650_bare_frame_utils.T650_USD = _env("PEGASUS_T650_USD", t650_bare_frame_utils.T650_USD)
+        self.drone_path = t650_bare_frame_utils.spawn_t650_with_mavlink(
             px4_path=self.pg.px4_path,
             px4_default_airframe=self.pg.px4_default_airframe,
             vehicle_id=0,
@@ -187,6 +195,8 @@ class FscLidarSim:
         self.tf_static = StaticTransformBroadcaster(self.node)
         self._publish_lidar_mount()
 
+        print(f"[lidar] extension code from {os.path.dirname(t650_bare_frame_utils.__file__)}\n"
+              f"[lidar] {'headless (RTX renders off screen)' if HEADLESS else 'windowed'}", flush=True)
         print(f"[lidar] {LIDAR_MODEL}{' / ' + LIDAR_VARIANT if LIDAR_VARIANT else ''} at {self.lidar._stage_prim_path}\n"
               f"[lidar] {'one cloud per full scan' if LIDAR_FULL_SCAN else 'one partial cloud per frame'} | "
               f"LaserScan {'on' if LIDAR_LASERSCAN else 'off'} | motion BVH {'on' if MOTION_BVH else 'off'}\n"
