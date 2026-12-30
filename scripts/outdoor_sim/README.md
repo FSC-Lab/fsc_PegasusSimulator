@@ -21,6 +21,11 @@ the LIDAR works the same. RViz itself needs a display.
 
 Topics and overrides: header of `application/px4_base/08_px4_single_drone_t650_lidar.py`.
 
+`start_t650_aerial_manipulator_lidar.sh` is the same with the robotic arm: the 3.75 kg aerial
+manipulator, flown by PX4 on GPS, arm held folded. Same arguments. It keeps its own PX4 parameter
+profile (`rootfs_fsc_outdoor_am_t650`). Topics, arm command and overrides: header of
+`application/robotic_arm/09_px4_t650_aerial_manipulator_lidar.py`.
+
 For external-vision flight indoors, use the isolated profiles provided by
 `scripts/indoor_sim/archive/start_single_drone_iris.sh` and
 `scripts/indoor_sim/lib/start_single_drone_x650.sh` instead.
