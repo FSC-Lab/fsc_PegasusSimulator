@@ -5,9 +5,14 @@ set -euo pipefail
 # parameter set:
 #
 #   external ROS 2 controller -> PX4 ActuatorMotors gate
-#       -> HIL_ACTUATOR_CONTROLS -> AM_realign plant with the T650 motor model
+#       -> HIL_ACTUATOR_CONTROLS -> AM_xfwd plant with the T650 motor model
 #          (MN4010, lambda=10.0265) + T650 body mass; the arm is PD-held at its
 #          home pose [0, 40, 40, 0] deg by the Isaac process itself
+#
+# With no display (e.g. plain SSH) this runs headless in the calling shell
+# (PEGASUS_HEADLESS=1); with a display it opens a new terminal. The arm servo
+# model defaults to "ideal" (no motor current noise) and the app checks the
+# total mass against 3.746170 kg.
 #
 # The external controller owns MicroXRCEAgent and all OFFBOARD/actuator topics.
 # This launcher only configures and starts PX4 SITL plus the simulated plant.
@@ -16,9 +21,10 @@ set -euo pipefail
 # (started FIRST — it owns the agent). Identical orchestration to
 # start_t650_direct_actuator_sitl.sh; what differs is the plant:
 #
-#   * Isaac entrypoint: application/robotic_arm/04_px4_direct_t650_aerial_manipulator_hold.py
-#     (AM_realign.usda, X650 frame + 4-DOF arm) instead of the bare
-#     05_px4_single_drone_t650.py.
+#   * Isaac entrypoint: application/robotic_arm/06_px4_t650_aerial_manipulator_free_flight.py
+#     (AM_xfwd.usda, X650 frame + 4-DOF arm) instead of the bare
+#     05_px4_single_drone_t650.py. With no arm torque commands arriving, 06
+#     holds the arm at home itself.
 #   * TOTAL flying mass 3.746 kg (T650 body 2.95 + AM rotors 0.1595 + arm
 #     0.6366) — expected hover command ~0.569, not the bare T650's ~0.503.
 #     Static thrust-to-weight 2.71.
@@ -49,8 +55,11 @@ fi
 CFG_NAME="$1"
 
 if [[ $IN_TERM -eq 0 ]]; then
-  open_new_terminal "$0" --in-terminal "$CFG_NAME"
-  exit 0
+  if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+    open_new_terminal "$0" --in-terminal "$CFG_NAME"
+    exit 0
+  fi
+  export PEGASUS_HEADLESS="${PEGASUS_HEADLESS:-1}"
 fi
 
 load_machine_config "$0" "$CFG_NAME"
@@ -65,9 +74,11 @@ PARAM_DELAY="${T650_AERIAL_MANIPULATOR_DIRECT_ACTUATOR_PARAM_DELAY:-8}"
 # launcher prefixes with the SITL build dir; the AM gets its own because PX4
 # `param save`s into it — sharing the bare-T650 profile would carry one
 # plant's saved tune into the other.
-export INDOOR_SIM_PEGASUS_SCRIPT="$REPO_ROOT/application/robotic_arm/04_px4_direct_t650_aerial_manipulator_hold.py"
+export INDOOR_SIM_PEGASUS_SCRIPT="$REPO_ROOT/application/robotic_arm/06_px4_t650_aerial_manipulator_free_flight.py"
 export INDOOR_SIM_VEHICLE_LABEL="AM-T650"
 export INDOOR_SIM_PX4_PROFILE="rootfs_fsc_indoor_am_t650"
+export PEGASUS_ARM_SERVO_MODEL="${PEGASUS_ARM_SERVO_MODEL:-ideal}"
+export PEGASUS_EXPECTED_TOTAL_MASS="3.746170"
 
 [[ -x "$BASE_LAUNCHER" ]] || { echo "ERROR: missing executable $BASE_LAUNCHER" >&2; exit 1; }
 [[ -x "$PARAM_SCRIPT" ]] || { echo "ERROR: missing executable $PARAM_SCRIPT" >&2; exit 1; }
