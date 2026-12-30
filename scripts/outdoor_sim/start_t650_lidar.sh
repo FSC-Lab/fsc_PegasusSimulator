@@ -12,11 +12,16 @@ set -euo pipefail
 #       start_t650_lidar.sh fsc_lab_machine Example_Rotary_2D
 #       start_t650_lidar.sh fsc_lab_machine OS1 OS1_REV7_128ch10hz1024res
 #
+# With no display (e.g. plain SSH) it runs HEADLESS in the calling shell; with a display it opens a
+# new terminal. Headless still renders with RTX, off screen, so the LIDAR works the same.
+# Without QGroundControl, take off from the PX4 pane: commander takeoff
+#
 # The model is an ARGUMENT because a new terminal does not reliably inherit this shell's
 # environment. For the other PEGASUS_* overrides run with --in-terminal, in the current terminal:
 #   PEGASUS_MOTION_BVH=1 ./scripts/outdoor_sim/start_t650_lidar.sh --in-terminal fsc_lab_machine
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=/dev/null
 source "$SCRIPT_DIR/common_config.sh"
 # shellcheck source=/dev/null
@@ -38,8 +43,12 @@ if [[ $# -lt 1 || $# -gt 3 ]]; then
 fi
 
 if [[ $IN_TERM -eq 0 ]]; then
-  open_new_terminal "$0" --in-terminal "$@"
-  exit 0
+  if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+    open_new_terminal "$0" --in-terminal "$@"
+    exit 0
+  fi
+  export PEGASUS_HEADLESS="${PEGASUS_HEADLESS:-1}"
+  echo "No display: running headless in this shell."
 fi
 
 CFG_NAME="$1"
@@ -48,10 +57,28 @@ CFG_NAME="$1"
 
 load_machine_config "$0" "$CFG_NAME"
 
-# Hard-coded relative path (same on all machines).
-PEGASUS_SCRIPT_REL="application/px4_base/08_px4_single_drone_t650_lidar.py"
-PEGASUS_SCRIPT="${FSC_PEGASUS_ROOT}/${PEGASUS_SCRIPT_REL}"
-RVIZ_CONFIG="${FSC_PEGASUS_ROOT}/scripts/config/lidar_view.rviz"
+# From THIS checkout, not the config's FSC_PEGASUS_ROOT: a machine can hold several checkouts, and
+# the scenario needs the matching extension code (the app puts this checkout first on sys.path).
+PEGASUS_SCRIPT="$REPO_ROOT/application/px4_base/08_px4_single_drone_t650_lidar.py"
+RVIZ_CONFIG="$REPO_ROOT/scripts/config/lidar_view.rviz"
+
+# The vehicle USD is not in git, so a second checkout may lack it: fall back to the configured one.
+T650_USD_REL="extensions/fsc_aerial_manipulation/fsc_aerial_manipulation/rotorcraft/assets/x650_new.usd"
+if [[ -z "${PEGASUS_T650_USD:-}" ]]; then
+  for root in "$REPO_ROOT" "$FSC_PEGASUS_ROOT"; do
+    if [[ -f "$root/$T650_USD_REL" ]]; then
+      export PEGASUS_T650_USD="$root/$T650_USD_REL"
+      break
+    fi
+  done
+fi
+[[ -f "${PEGASUS_T650_USD:-}" ]] || {
+  echo "ERROR: vehicle asset x650_new.usd not found in $REPO_ROOT or $FSC_PEGASUS_ROOT" >&2
+  echo "       (under $T650_USD_REL). Set PEGASUS_T650_USD to a copy." >&2
+  exit 1
+}
+echo "Code:  $REPO_ROOT"
+echo "Drone: $PEGASUS_T650_USD"
 
 [[ -f "$PEGASUS_SCRIPT" ]] || { echo "ERROR: Pegasus script not found: $PEGASUS_SCRIPT" >&2; exit 1; }
 
@@ -60,7 +87,7 @@ RVIZ_CONFIG="${FSC_PEGASUS_ROOT}/scripts/config/lidar_view.rviz"
 ISAAC_ENV=""
 for var in PEGASUS_LIDAR_MODEL PEGASUS_LIDAR_VARIANT PEGASUS_LIDAR_POS PEGASUS_LIDAR_RPY \
            PEGASUS_LIDAR_FULL_SCAN PEGASUS_LIDAR_LASERSCAN PEGASUS_LIDAR_SCENE PEGASUS_LIDAR_OBJECTS \
-           PEGASUS_MOTION_BVH PEGASUS_SPAWN_POS PEGASUS_SPAWN_YAW \
+           PEGASUS_MOTION_BVH PEGASUS_SPAWN_POS PEGASUS_SPAWN_YAW PEGASUS_T650_USD \
            PEGASUS_HEADLESS PEGASUS_STEPS PEGASUS_PX4_LOCKSTEP; do
   printf -v ISAAC_ENV '%s%s=%q ' "$ISAAC_ENV" "$var" "${!var:-}"
 done
